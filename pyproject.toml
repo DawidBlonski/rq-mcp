@@ -1,0 +1,37 @@
+[project]
+name = "rq-mcp"
+version = "0.1.0"
+description = "MCP server for inspecting and operating Redis Queue (RQ)"
+readme = "README.md"
+requires-python = ">=3.14"
+license = { text = "MIT" }
+dependencies = [
+    "mcp>=2.2.0",
+    "rq>=2.12.0",
+]
+
+[project.scripts]
+rq-mcp = "rq_mcp:main"
+
+[build-system]
+requires = ["uv_build>=0.11.26,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "ruff>=0.16.6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.format]
+quote-style = "double"
