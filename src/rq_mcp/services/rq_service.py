@@ -6,12 +6,30 @@ This module owns all Redis/RQ business logic. MCP tools should call into
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 import redis
 import rq
 from redis import Redis
 from rq import Queue, Worker
+from rq.exceptions import NoSuchJobError
+from rq.job import Job, JobStatus
+from rq.results import Result
+
+_LISTABLE_STATUSES = (
+    JobStatus.QUEUED,
+    JobStatus.STARTED,
+    JobStatus.FINISHED,
+    JobStatus.FAILED,
+    JobStatus.DEFERRED,
+    JobStatus.SCHEDULED,
+    JobStatus.CANCELED,
+)
+
+
+def _isoformat(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
 
 
 class RQService:
@@ -50,8 +68,75 @@ class RQService:
     def _get_queues(self) -> list[Queue]:
         return Queue.all(connection=self._redis)
 
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        """Return full details for a single job, or None if it doesn't exist."""
+        try:
+            job = Job.fetch(job_id, connection=self._redis)
+        except NoSuchJobError:
+            return None
+
+        latest_result = job.latest_result()
+        return_value = None
+        exc_info = None
+        if latest_result is not None:
+            if latest_result.type is Result.Type.SUCCESSFUL:
+                return_value = latest_result.return_value
+            elif latest_result.type is Result.Type.FAILED:
+                exc_info = latest_result.exc_string
+
+        return {
+            "id": job.id,
+            "status": job.get_status(refresh=False).value,
+            "origin": job.origin,
+            "func_name": job.func_name,
+            "args": list(job.args),
+            "kwargs": job.kwargs,
+            "description": job.description,
+            "result": return_value,
+            "exc_info": exc_info,
+            "created_at": _isoformat(job.created_at),
+            "enqueued_at": _isoformat(job.enqueued_at),
+            "started_at": _isoformat(job.started_at),
+            "ended_at": _isoformat(job.ended_at),
+        }
+
+    def list_jobs(self, queue_name: str, status: str, limit: int = 20) -> dict[str, Any]:
+        """Return job summaries for a queue filtered by status, plus a total count."""
+        valid = ", ".join(s.value for s in _LISTABLE_STATUSES)
+        try:
+            job_status = JobStatus(status)
+        except ValueError as exc:
+            raise ValueError(f"Invalid status {status!r}. Must be one of: {valid}") from exc
+        if job_status not in _LISTABLE_STATUSES:
+            raise ValueError(f"Invalid status {status!r}. Must be one of: {valid}")
+
+        # RQ queues are lazy/virtual: an unknown queue_name is not an error,
+        # it just has no jobs.
+        queue = Queue(queue_name, connection=self._redis)
+
+        if job_status is JobStatus.QUEUED:
+            job_ids = queue.get_job_ids(0, limit)
+            total = queue.count
+        else:
+            registry = getattr(queue, f"{job_status.value}_job_registry")
+            job_ids = registry.get_job_ids(0, limit - 1)
+            total = registry.count
+
+        jobs = Job.fetch_many(job_ids, connection=self._redis)
+        summaries = [
+            {
+                "id": job.id,
+                "func_name": job.func_name,
+                "description": job.description,
+                "enqueued_at": _isoformat(job.enqueued_at),
+            }
+            for job in jobs
+            if job is not None
+        ]
+
+        return {"queue": queue_name, "status": job_status.value, "total": total, "jobs": summaries}
+
     # Future extension points (not yet implemented):
-    # - job inspection (get_job, list jobs by status)
     # - worker inspection (list_workers, worker details)
-    # - failed job handling (list/retry/requeue failed jobs)
+    # - failed job handling (retry/requeue failed jobs)
     # - queue diagnostics (empty, drain, purge)

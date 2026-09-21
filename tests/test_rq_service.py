@@ -3,9 +3,13 @@ connection and RQ classes are mocked."""
 
 from __future__ import annotations
 
+from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 import redis as redis_module
+from rq.exceptions import NoSuchJobError
+from rq.job import JobStatus
+from rq.results import Result
 
 from rq_mcp.services.rq_service import RQService
 
@@ -70,3 +74,198 @@ def test_list_queues_empty_when_no_queues() -> None:
         queues = service.list_queues()
 
     assert queues == []
+
+
+def test_get_job_returns_none_when_job_does_not_exist() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", side_effect=NoSuchJobError("no such job")):
+        job = service.get_job("missing")
+
+    assert job is None
+
+
+def test_get_job_returns_details_for_finished_job() -> None:
+    service = make_service()
+
+    fake_job = MagicMock()
+    fake_job.id = "job-1"
+    fake_job.get_status.return_value = JobStatus.FINISHED
+    fake_job.origin = "default"
+    fake_job.func_name = "tasks.add"
+    fake_job.args = (2, 3)
+    fake_job.kwargs = {}
+    fake_job.description = "tasks.add(2, 3)"
+    fake_job.created_at = datetime(2026, 1, 1, 12, 0, 0)
+    fake_job.enqueued_at = datetime(2026, 1, 1, 12, 0, 1)
+    fake_job.started_at = datetime(2026, 1, 1, 12, 0, 2)
+    fake_job.ended_at = datetime(2026, 1, 1, 12, 0, 3)
+    fake_job.latest_result.return_value = MagicMock(type=Result.Type.SUCCESSFUL, return_value=5)
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job):
+        job = service.get_job("job-1")
+
+    assert job["status"] == "finished"
+    assert job["result"] == 5
+    assert job["exc_info"] is None
+    assert job["args"] == [2, 3]
+    assert job["created_at"] == "2026-01-01T12:00:00"
+
+
+def test_get_job_includes_exc_info_for_failed_job() -> None:
+    service = make_service()
+
+    fake_job = MagicMock()
+    fake_job.id = "job-2"
+    fake_job.get_status.return_value = JobStatus.FAILED
+    fake_job.args = ()
+    fake_job.kwargs = {}
+    fake_job.created_at = None
+    fake_job.enqueued_at = None
+    fake_job.started_at = None
+    fake_job.ended_at = None
+    fake_job.latest_result.return_value = MagicMock(
+        type=Result.Type.FAILED, exc_string="RuntimeError: boom"
+    )
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job):
+        job = service.get_job("job-2")
+
+    assert job["status"] == "failed"
+    assert job["result"] is None
+    assert job["exc_info"] == "RuntimeError: boom"
+
+
+def test_get_job_when_job_has_no_result_yet() -> None:
+    service = make_service()
+
+    fake_job = MagicMock()
+    fake_job.get_status.return_value = JobStatus.QUEUED
+    fake_job.args = ()
+    fake_job.kwargs = {}
+    fake_job.created_at = None
+    fake_job.enqueued_at = None
+    fake_job.started_at = None
+    fake_job.ended_at = None
+    fake_job.latest_result.return_value = None
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job):
+        job = service.get_job("job-3")
+
+    assert job["result"] is None
+    assert job["exc_info"] is None
+
+
+def test_list_jobs_rejects_invalid_status() -> None:
+    service = make_service()
+
+    try:
+        service.list_jobs("default", "bogus")
+        raised = False
+    except ValueError:
+        raised = True
+
+    assert raised
+
+
+def test_list_jobs_rejects_unsupported_status() -> None:
+    service = make_service()
+
+    for status in ("stopped", "created"):
+        try:
+            service.list_jobs("default", status)
+            raised = False
+        except ValueError:
+            raised = True
+        assert raised, f"expected ValueError for status={status!r}"
+
+
+def _fake_job_summary(job_id: str) -> MagicMock:
+    job = MagicMock()
+    job.id = job_id
+    job.func_name = "tasks.add"
+    job.description = "tasks.add(2, 3)"
+    job.enqueued_at = None
+    return job
+
+
+def test_list_jobs_queued_uses_queue_get_job_ids() -> None:
+    service = make_service()
+
+    fake_queue = MagicMock()
+    fake_queue.get_job_ids.return_value = ["id1", "id2"]
+    fake_queue.count = 2
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch(
+            "rq_mcp.services.rq_service.Job.fetch_many",
+            return_value=[_fake_job_summary("id1"), _fake_job_summary("id2")],
+        ),
+    ):
+        result = service.list_jobs("default", "queued")
+
+    assert result["status"] == "queued"
+    assert result["total"] == 2
+    assert len(result["jobs"]) == 2
+    fake_queue.get_job_ids.assert_called_once_with(0, 20)
+
+
+def test_list_jobs_failed_uses_failed_job_registry() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = ["id1"]
+    fake_registry.count = 1
+    fake_queue = MagicMock()
+    fake_queue.failed_job_registry = fake_registry
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch(
+            "rq_mcp.services.rq_service.Job.fetch_many",
+            return_value=[_fake_job_summary("id1")],
+        ),
+    ):
+        result = service.list_jobs("default", "failed")
+
+    assert result["status"] == "failed"
+    assert result["total"] == 1
+    fake_registry.get_job_ids.assert_called_once_with(0, 19)
+
+
+def test_list_jobs_skips_missing_jobs_from_fetch_many() -> None:
+    service = make_service()
+
+    fake_queue = MagicMock()
+    fake_queue.get_job_ids.return_value = ["id1", "id2"]
+    fake_queue.count = 2
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch(
+            "rq_mcp.services.rq_service.Job.fetch_many",
+            return_value=[_fake_job_summary("id1"), None],
+        ),
+    ):
+        result = service.list_jobs("default", "queued")
+
+    assert len(result["jobs"]) == 1
+    assert result["jobs"][0]["id"] == "id1"
+
+
+def test_list_jobs_empty_when_no_jobs_at_status() -> None:
+    service = make_service()
+
+    fake_queue = MagicMock()
+    fake_queue.get_job_ids.return_value = []
+    fake_queue.count = 0
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=[]),
+    ):
+        result = service.list_jobs("default", "queued")
+
+    assert result["jobs"] == []
+    assert result["total"] == 0

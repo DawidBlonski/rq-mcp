@@ -6,6 +6,7 @@ from mcp.server.mcpserver import MCPServer
 
 from rq_mcp.config import get_settings
 from rq_mcp.services.rq_service import RQService
+from rq_mcp.tools.jobs import register_job_tools
 from rq_mcp.tools.system import register_system_tools
 
 
@@ -16,10 +17,16 @@ def create_server() -> MCPServer:
 
     server = MCPServer(name="rq-mcp")
     register_system_tools(server, service)
+    register_job_tools(server, service)
     return server
+
+
+# Module-level instance so tooling like `mcp dev` / the MCP Inspector can
+# discover the server without needing an explicit `:object` suffix (it
+# looks for a top-level `mcp`, `server`, or `app` variable).
+server = create_server()
 
 
 def run() -> None:
     """Run the MCP server over stdio transport."""
-    server = create_server()
     server.run(transport="stdio")
