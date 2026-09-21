@@ -11,6 +11,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from rq_mcp.services.rq_service import RQService
+from rq_mcp.tools._annotations import READONLY_ANNOTATIONS
 
 
 def register_system_tools(server: MCPServer, service: RQService) -> None:
@@ -24,9 +25,4 @@ def register_system_tools(server: MCPServer, service: RQService) -> None:
         """
         return service.get_info()
 
-    def list_queues() -> list[dict[str, Any]]:
-        """Return all discovered RQ queues with their name and job count."""
-        return service.list_queues()
-
-    server.add_tool(get_rq_info)
-    server.add_tool(list_queues)
+    server.add_tool(get_rq_info, annotations=READONLY_ANNOTATIONS)

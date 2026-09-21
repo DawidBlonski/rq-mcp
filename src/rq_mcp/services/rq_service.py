@@ -6,7 +6,7 @@ This module owns all Redis/RQ business logic. MCP tools should call into
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import redis
@@ -26,6 +26,10 @@ _LISTABLE_STATUSES = (
     JobStatus.SCHEDULED,
     JobStatus.CANCELED,
 )
+
+# Every status except QUEUED has a per-queue registry; QUEUED is the
+# queue's own Redis list (queue.count), not a registry.
+_QUEUE_REGISTRY_STATUSES = tuple(s for s in _LISTABLE_STATUSES if s is not JobStatus.QUEUED)
 
 
 def _isoformat(value: datetime | None) -> str | None:
@@ -62,8 +66,50 @@ class RQService:
         return info
 
     def list_queues(self) -> list[dict[str, Any]]:
-        """Return basic details for every discovered queue."""
-        return [{"name": queue.name, "job_count": queue.count} for queue in self._get_queues()]
+        """Return per-status job counts and worker count for every discovered queue."""
+        return [
+            {
+                "name": queue.name,
+                "counts": self._queue_status_counts(queue),
+                "worker_count": Worker.count(connection=self._redis, queue=queue),
+            }
+            for queue in self._get_queues()
+        ]
+
+    def get_queue(self, name: str) -> dict[str, Any]:
+        """Return detailed status for a single queue by name.
+
+        RQ queues are lazy/virtual: an unknown name is not an error, it
+        just has no jobs (same precedent as list_jobs/list_workers).
+        """
+        queue = Queue(name, connection=self._redis)
+
+        # Bounded read: LRANGE(key, 0, 0), never an unbounded 0..-1 range.
+        oldest_job_ids = queue.get_job_ids(0, 1)
+        oldest_age_s = None
+        if oldest_job_ids:
+            oldest_job = Job.fetch(oldest_job_ids[0], connection=self._redis)
+            if oldest_job.enqueued_at is not None:
+                oldest_age_s = (datetime.now(UTC) - oldest_job.enqueued_at).total_seconds()
+
+        return {
+            "name": name,
+            "counts": self._queue_status_counts(queue),
+            "worker_count": Worker.count(connection=self._redis, queue=queue),
+            "oldest_queued_job_age_s": oldest_age_s,
+            # RQ does not persist a per-queue default_timeout to Redis, so
+            # this reflects our own Queue()'s default (180s) unless the
+            # process that created this Queue object configured otherwise
+            # -- it is not necessarily what any given producer used.
+            "default_timeout": queue._default_timeout,
+        }
+
+    def _queue_status_counts(self, queue: Queue) -> dict[str, int]:
+        counts = {JobStatus.QUEUED.value: queue.count}
+        for status in _QUEUE_REGISTRY_STATUSES:
+            registry = getattr(queue, f"{status.value}_job_registry")
+            counts[status.value] = registry.count
+        return counts
 
     def _get_queues(self) -> list[Queue]:
         return Queue.all(connection=self._redis)

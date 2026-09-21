@@ -7,6 +7,7 @@ from mcp.server.mcpserver import MCPServer
 from rq_mcp.config import get_settings
 from rq_mcp.services.rq_service import RQService
 from rq_mcp.tools.jobs import register_job_tools
+from rq_mcp.tools.queues import register_queue_tools
 from rq_mcp.tools.system import register_system_tools
 from rq_mcp.tools.workers import register_worker_tools
 
@@ -18,6 +19,7 @@ def create_server() -> MCPServer:
 
     server = MCPServer(name="rq-mcp")
     register_system_tools(server, service)
+    register_queue_tools(server, service)
     register_job_tools(server, service)
     register_worker_tools(server, service)
     return server

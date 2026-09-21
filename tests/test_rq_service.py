@@ -3,9 +3,10 @@ connection and RQ classes are mocked."""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
+import pytest
 import redis as redis_module
 from rq.exceptions import NoSuchJobError
 from rq.job import JobStatus
@@ -54,17 +55,45 @@ def test_get_info_when_redis_reachable() -> None:
     assert info["worker_count"] == 2
 
 
-def test_list_queues_returns_name_and_job_count() -> None:
+def _fake_queue(name: str = "default", *, count: int = 0) -> MagicMock:
+    """A Queue mock with .count and every per-status registry's .count set to 0
+    by default, so tests only need to override what they care about."""
+    queue = MagicMock()
+    queue.name = name
+    queue.count = count
+    queue.get_job_ids.return_value = []
+    for status in ("started", "finished", "failed", "deferred", "scheduled", "canceled"):
+        getattr(queue, f"{status}_job_registry").count = 0
+    return queue
+
+
+def test_list_queues_returns_per_status_counts_and_worker_count() -> None:
     service = make_service()
 
-    fake_queue = MagicMock()
-    fake_queue.name = "default"
-    fake_queue.count = 5
+    fake_queue = _fake_queue("default", count=5)
+    fake_queue.failed_job_registry.count = 2
 
-    with patch("rq_mcp.services.rq_service.Queue.all", return_value=[fake_queue]):
+    with (
+        patch("rq_mcp.services.rq_service.Queue.all", return_value=[fake_queue]),
+        patch("rq_mcp.services.rq_service.Worker.count", return_value=3),
+    ):
         queues = service.list_queues()
 
-    assert queues == [{"name": "default", "job_count": 5}]
+    assert queues == [
+        {
+            "name": "default",
+            "counts": {
+                "queued": 5,
+                "started": 0,
+                "finished": 0,
+                "failed": 2,
+                "deferred": 0,
+                "scheduled": 0,
+                "canceled": 0,
+            },
+            "worker_count": 3,
+        }
+    ]
 
 
 def test_list_queues_empty_when_no_queues() -> None:
@@ -74,6 +103,44 @@ def test_list_queues_empty_when_no_queues() -> None:
         queues = service.list_queues()
 
     assert queues == []
+
+
+def test_get_queue_returns_counts_and_worker_count() -> None:
+    service = make_service()
+
+    fake_queue = _fake_queue("default", count=0)
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Worker.count", return_value=1),
+    ):
+        result = service.get_queue("default")
+
+    assert result["name"] == "default"
+    assert result["counts"]["queued"] == 0
+    assert result["worker_count"] == 1
+    assert result["oldest_queued_job_age_s"] is None
+    assert result["default_timeout"] == fake_queue._default_timeout
+
+
+def test_get_queue_computes_oldest_job_age() -> None:
+    service = make_service()
+
+    fake_queue = _fake_queue("default", count=1)
+    fake_queue.get_job_ids.return_value = ["job-1"]
+
+    fake_job = MagicMock()
+    fake_job.enqueued_at = datetime.now(UTC) - timedelta(seconds=42)
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Worker.count", return_value=0),
+        patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job),
+    ):
+        result = service.get_queue("default")
+
+    assert result["oldest_queued_job_age_s"] == pytest.approx(42, abs=2)
+    fake_queue.get_job_ids.assert_called_once_with(0, 1)
 
 
 def test_get_job_returns_none_when_job_does_not_exist() -> None:
