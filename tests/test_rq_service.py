@@ -269,3 +269,122 @@ def test_list_jobs_empty_when_no_jobs_at_status() -> None:
 
     assert result["jobs"] == []
     assert result["total"] == 0
+
+
+def _fake_worker(name: str, *, state: str = "idle", current_job_id: str | None = None) -> MagicMock:
+    worker = MagicMock()
+    worker.name = name
+    worker.get_state.return_value = state
+    worker.queue_names.return_value = ["default"]
+    worker.get_current_job_id.return_value = current_job_id
+    worker.successful_job_count = 3
+    worker.failed_job_count = 1
+    return worker
+
+
+def test_list_workers_returns_summaries_for_each_worker() -> None:
+    service = make_service()
+
+    workers = [_fake_worker("w1"), _fake_worker("w2", state="busy", current_job_id="job-9")]
+
+    with patch("rq_mcp.services.rq_service.Worker.all", return_value=workers):
+        result = service.list_workers()
+
+    assert len(result) == 2
+    assert result[0] == {
+        "name": "w1",
+        "state": "idle",
+        "queue_names": ["default"],
+        "current_job_id": None,
+        "successful_job_count": 3,
+        "failed_job_count": 1,
+    }
+    assert result[1]["name"] == "w2"
+    assert result[1]["state"] == "busy"
+    assert result[1]["current_job_id"] == "job-9"
+
+
+def test_list_workers_empty_when_no_workers() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.Worker.all", return_value=[]):
+        result = service.list_workers()
+
+    assert result == []
+
+
+def test_list_workers_includes_current_job_id_when_busy() -> None:
+    service = make_service()
+
+    workers = [_fake_worker("w1", state="busy", current_job_id="job-42")]
+
+    with patch("rq_mcp.services.rq_service.Worker.all", return_value=workers):
+        result = service.list_workers()
+
+    assert result[0]["state"] == "busy"
+    assert result[0]["current_job_id"] == "job-42"
+
+
+def test_list_workers_current_job_id_none_when_idle() -> None:
+    service = make_service()
+
+    workers = [_fake_worker("w1")]
+
+    with patch("rq_mcp.services.rq_service.Worker.all", return_value=workers):
+        result = service.list_workers()
+
+    assert result[0]["current_job_id"] is None
+
+
+def test_get_worker_returns_none_when_worker_does_not_exist() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.Worker.find_by_key", return_value=None):
+        worker = service.get_worker("missing")
+
+    assert worker is None
+
+
+def test_get_worker_returns_full_details_for_existing_worker() -> None:
+    service = make_service()
+
+    fake_worker = MagicMock()
+    fake_worker.name = "w1"
+    fake_worker.get_state.return_value = "idle"
+    fake_worker.hostname = "host1"
+    fake_worker.ip_address = "127.0.0.1"
+    fake_worker.pid = 123
+    fake_worker.queue_names.return_value = ["default", "reports"]
+    fake_worker.get_current_job_id.return_value = None
+    fake_worker.birth_date = datetime(2026, 1, 1, 9, 0, 0)
+    fake_worker.last_heartbeat = datetime(2026, 1, 1, 10, 0, 0)
+    fake_worker.successful_job_count = 5
+    fake_worker.failed_job_count = 0
+    fake_worker.total_working_time = 12.5
+
+    with patch("rq_mcp.services.rq_service.Worker.find_by_key", return_value=fake_worker):
+        worker = service.get_worker("w1")
+
+    assert worker == {
+        "name": "w1",
+        "state": "idle",
+        "hostname": "host1",
+        "ip_address": "127.0.0.1",
+        "pid": 123,
+        "queue_names": ["default", "reports"],
+        "current_job_id": None,
+        "birth_date": "2026-01-01T09:00:00",
+        "last_heartbeat": "2026-01-01T10:00:00",
+        "successful_job_count": 5,
+        "failed_job_count": 0,
+        "total_working_time": 12.5,
+    }
+
+
+def test_get_worker_uses_correct_redis_key_prefix() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.Worker.find_by_key", return_value=None) as find_by_key:
+        service.get_worker("myworker")
+
+    find_by_key.assert_called_once_with("rq:worker:myworker", connection=service._redis)

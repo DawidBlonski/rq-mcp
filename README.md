@@ -53,9 +53,9 @@ uv run mcp dev src/rq_mcp/server.py
 ```
 
 In the Inspector UI, connect and use "List Tools" to see `get_rq_info`,
-`list_queues`, `get_job`, and `list_jobs`, then run them to see the seeded
-data. `mcp dev` requires the `cli` extra, which is already included as a
-dev dependency.
+`list_queues`, `get_job`, `list_jobs`, `list_workers`, and `get_worker`,
+then run them to see the seeded data. `mcp dev` requires the `cli` extra,
+which is already included as a dev dependency.
 
 `seed_queues.py` doesn't print job IDs, but that's fine — call `list_jobs`
 (e.g. `queue_name="default", status="queued"`) to see the seeded jobs and
@@ -63,11 +63,19 @@ copy an `id` from the response, then pass it to `get_job` to see its full
 details.
 
 Optionally, run the example worker in another terminal so jobs actually get
-processed instead of just sitting queued:
+processed instead of just sitting queued, and so you have a live worker to
+inspect with `list_workers`/`get_worker`:
 
 ```bash
 uv run python examples/worker.py
 ```
+
+It processes the seeded jobs (a few seconds) and then keeps running,
+waiting for more — call `list_workers` any time afterward to see it in the
+`idle` state, or call `get_worker` with the name shown in `list_workers`'s
+output. To catch it in the `busy` state instead, re-run `seed_queues.py`
+and immediately call `list_workers`/`get_worker` while `slow_task` is still
+running.
 
 See [`examples/`](examples/) for the job definitions and scripts.
 
@@ -99,6 +107,11 @@ uv run python -m rq_mcp
   timestamps), or `null` if the job doesn't exist.
 - `list_jobs` — jobs in a queue filtered by status (queued, started,
   finished, failed, deferred, scheduled, canceled), with a total count.
+- `list_workers` — summary of every registered worker (name, state,
+  queues it listens to, current job ID if any, and job counters).
+- `get_worker` — full details for a single worker by name (state,
+  hostname, IP, PID, queues, current job ID, timestamps, job counters,
+  total working time), or `null` if it isn't currently registered.
 
 ## Running tests
 

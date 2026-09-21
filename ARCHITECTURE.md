@@ -31,7 +31,8 @@ that are already JSON-serializable, so the tool layer doesn't need to
 transform anything.
 
 **`tools/*.py`** — one `register_*_tools(server, service)` function per
-topic (currently `tools/system.py` and `tools/jobs.py`). Each tool is a small closure
+topic (currently `tools/system.py`, `tools/jobs.py`, and `tools/workers.py`).
+Each tool is a small closure
 that calls into `RQService` and returns its result directly. Tools contain
 no Redis/RQ calls themselves — if you're writing `import redis` inside a
 `tools/` file, that logic belongs in the service layer instead.
@@ -51,8 +52,8 @@ explicit `path:object` suffix (it looks for a top-level `mcp`, `server`, or
    the MCP protocol over stdin/stdout.
 2. The client calls `list_tools`; `MCPServer` returns the tools registered
    in `server.py` (currently `get_rq_info`, `list_queues`, `get_job`,
-   `list_jobs`), with schemas derived from each tool function's signature
-   and docstring.
+   `list_jobs`, `list_workers`, `get_worker`), with schemas derived from
+   each tool function's signature and docstring.
 3. The client calls a tool by name, e.g. `list_queues`. `MCPServer`
    invokes the corresponding closure in `tools/system.py`.
 4. The tool function calls `service.list_queues()`. `RQService` talks to
@@ -72,8 +73,8 @@ synchronous round-trip to Redis.
   or reuse without an MCP server at all, which is exactly what
   `tests/test_rq_service.py` does (see below).
 - **One `register_*_tools` function per topic** keeps `server.py` from
-  becoming a dumping ground as more tools are added — `tools/jobs.py` is
-  the first example, alongside the original `tools/system.py`; see
+  becoming a dumping ground as more tools are added — `tools/jobs.py` and
+  `tools/workers.py` followed the original `tools/system.py`; see
   Extension points for what's likely to follow the same pattern.
 
 ## Testing
@@ -90,8 +91,6 @@ to exercise the full stack by hand.
 Per the roadmap comment in `rq_service.py`, the next layers of
 functionality are expected to be, in the same tools → service pattern:
 
-- **Worker inspection** — `list_workers`, per-worker details (state,
-  current job, queues).
 - **Failed job handling** — retry/requeue failed jobs (listing is now
   covered by `list_jobs(status="failed")`).
 - **Queue diagnostics** — empty, drain, purge a queue.

@@ -136,7 +136,46 @@ class RQService:
 
         return {"queue": queue_name, "status": job_status.value, "total": total, "jobs": summaries}
 
+    def list_workers(self) -> list[dict[str, Any]]:
+        """Return summaries for every currently registered worker."""
+        workers = Worker.all(connection=self._redis)
+        return [
+            {
+                "name": worker.name,
+                "state": worker.get_state(),
+                "queue_names": worker.queue_names(),
+                # get_current_job_id() does its own Redis HGET; it isn't
+                # populated by Worker.all()/refresh(), so this is an extra
+                # round trip per worker (unavoidable with this RQ version).
+                "current_job_id": worker.get_current_job_id(),
+                "successful_job_count": worker.successful_job_count,
+                "failed_job_count": worker.failed_job_count,
+            }
+            for worker in workers
+        ]
+
+    def get_worker(self, name: str) -> dict[str, Any] | None:
+        """Return full details for a single worker by name, or None if it isn't registered."""
+        key = Worker.redis_worker_namespace_prefix + name
+        worker = Worker.find_by_key(key, connection=self._redis)
+        if worker is None:
+            return None
+
+        return {
+            "name": worker.name,
+            "state": worker.get_state(),
+            "hostname": worker.hostname,
+            "ip_address": worker.ip_address,
+            "pid": worker.pid,
+            "queue_names": worker.queue_names(),
+            "current_job_id": worker.get_current_job_id(),
+            "birth_date": _isoformat(worker.birth_date),
+            "last_heartbeat": _isoformat(worker.last_heartbeat),
+            "successful_job_count": worker.successful_job_count,
+            "failed_job_count": worker.failed_job_count,
+            "total_working_time": worker.total_working_time,
+        }
+
     # Future extension points (not yet implemented):
-    # - worker inspection (list_workers, worker details)
     # - failed job handling (retry/requeue failed jobs)
     # - queue diagnostics (empty, drain, purge)
