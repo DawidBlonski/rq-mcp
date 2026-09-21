@@ -11,7 +11,9 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from rq_mcp.services.helpers import MAX_FIELD_BYTES
 from rq_mcp.services.rq_service import RQService
+from rq_mcp.tools._annotations import READONLY_ANNOTATIONS
 
 
 def register_job_tools(server: MCPServer, service: RQService) -> None:
@@ -20,24 +22,35 @@ def register_job_tools(server: MCPServer, service: RQService) -> None:
     def get_job(job_id: str) -> dict[str, Any] | None:
         """Return full details for a single RQ job by ID, or null if it does not exist.
 
-        Includes status, origin queue, function name, args/kwargs, the
-        result (if finished) or exception info (if failed), and lifecycle
-        timestamps.
+        Includes status, origin queue, function name, redacted/truncated
+        args/kwargs/meta, timeout, ttl, dependency IDs, worker name, and
+        lifecycle timestamps. Does not include the job's result or
+        exception info -- use `get_job_result` for that.
         """
         return service.get_job(job_id)
 
-    def list_jobs(queue_name: str, status: str, limit: int = 20) -> dict[str, Any]:
+    def get_job_result(job_id: str, max_bytes: int = MAX_FIELD_BYTES) -> dict[str, Any] | None:
+        """Return a job's result/exc_info, or null if the job does not exist.
+
+        Truncated to `max_bytes`, with a `truncated` flag when that
+        happened.
+        """
+        return service.get_job_result(job_id, max_bytes)
+
+    def list_jobs(queue_name: str, status: str, offset: int = 0, limit: int = 20) -> dict[str, Any]:
         """List jobs in a queue filtered by status.
 
         `status` must be one of: queued, started, finished, failed,
-        deferred, scheduled, canceled. Returns up to `limit` job summaries
-        (id, function name, description, enqueued_at) plus the total number
+        deferred, scheduled, canceled. Returns up to `limit` (max 100) job
+        summaries (id, function name, description, status, enqueued_at,
+        started_at, ended_at) starting at `offset`, plus the total number
         of jobs at that status in the queue.
         """
         try:
-            return service.list_jobs(queue_name, status, limit)
+            return service.list_jobs(queue_name, status, offset, limit)
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
-    server.add_tool(get_job)
-    server.add_tool(list_jobs)
+    server.add_tool(get_job, annotations=READONLY_ANNOTATIONS)
+    server.add_tool(get_job_result, annotations=READONLY_ANNOTATIONS)
+    server.add_tool(list_jobs, annotations=READONLY_ANNOTATIONS)
