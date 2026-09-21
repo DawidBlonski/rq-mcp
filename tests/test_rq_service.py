@@ -498,6 +498,120 @@ def test_list_jobs_includes_status_and_timestamps_in_summary() -> None:
     assert summary["ended_at"] is None
 
 
+def _fake_failed_job(
+    job_id: str, func_name: str, exc_string: str | None, ended_at: datetime | None
+) -> MagicMock:
+    job = MagicMock()
+    job.id = job_id
+    job.func_name = func_name
+    job.ended_at = ended_at
+    job.latest_result.return_value = (
+        MagicMock(exc_string=exc_string) if exc_string is not None else None
+    )
+    return job
+
+
+def test_summarize_failures_groups_by_func_name_and_exception_type() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = ["a", "b", "c"]
+    fake_queue = MagicMock()
+    fake_queue.failed_job_registry = fake_registry
+
+    jobs = [
+        _fake_failed_job("a", "tasks.add", "RuntimeError: boom", datetime(2026, 1, 1, 10, 0, 0)),
+        _fake_failed_job("b", "tasks.add", "RuntimeError: boom", datetime(2026, 1, 1, 11, 0, 0)),
+        _fake_failed_job("c", "tasks.add", "ValueError: bad input", datetime(2026, 1, 1, 12, 0, 0)),
+    ]
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=jobs),
+    ):
+        result = service.summarize_failures("default")
+
+    assert result["scanned"] == 3
+    failures = {f["exc_type"]: f for f in result["failures"]}
+    assert failures["RuntimeError"]["count"] == 2
+    assert failures["RuntimeError"]["first_failure_at"] == "2026-01-01T10:00:00"
+    assert failures["RuntimeError"]["last_failure_at"] == "2026-01-01T11:00:00"
+    assert failures["ValueError"]["count"] == 1
+
+
+def test_summarize_failures_respects_limit() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = []
+    fake_queue = MagicMock()
+    fake_queue.failed_job_registry = fake_registry
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=[]),
+    ):
+        service.summarize_failures("default", limit=50)
+
+    fake_registry.get_job_ids.assert_called_once_with(0, 49)
+
+
+def test_summarize_failures_empty_registry() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = []
+    fake_queue = MagicMock()
+    fake_queue.failed_job_registry = fake_registry
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=[]),
+    ):
+        result = service.summarize_failures("default")
+
+    assert result == {"queue": "default", "scanned": 0, "failures": []}
+
+
+def test_summarize_failures_handles_exception_with_no_message() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = ["a"]
+    fake_queue = MagicMock()
+    fake_queue.failed_job_registry = fake_registry
+
+    jobs = [_fake_failed_job("a", "tasks.add", "SystemExit", datetime(2026, 1, 1, 10, 0, 0))]
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=jobs),
+    ):
+        result = service.summarize_failures("default")
+
+    assert result["failures"][0]["exc_type"] == "SystemExit"
+
+
+def test_summarize_failures_handles_missing_result() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = ["a"]
+    fake_queue = MagicMock()
+    fake_queue.failed_job_registry = fake_registry
+
+    jobs = [_fake_failed_job("a", "tasks.add", None, None)]
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=jobs),
+    ):
+        result = service.summarize_failures("default")
+
+    assert result["failures"][0]["exc_type"] == "Unknown"
+    assert result["failures"][0]["first_failure_at"] is None
+
+
 def _fake_worker(name: str, *, state: str = "idle", current_job_id: str | None = None) -> MagicMock:
     worker = MagicMock()
     worker.name = name

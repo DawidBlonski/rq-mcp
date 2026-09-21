@@ -51,6 +51,16 @@ def register_job_tools(server: MCPServer, service: RQService) -> None:
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
+    def summarize_failures(queue_name: str, limit: int = 200) -> dict[str, Any]:
+        """Group a queue's failed jobs by function name + exception type.
+
+        Scans up to `limit` failed jobs (default 200) and returns one
+        entry per (function, exception type) group: count, an example
+        job ID, and first/last failure timestamps.
+        """
+        return service.summarize_failures(queue_name, limit)
+
     server.add_tool(get_job, annotations=READONLY_ANNOTATIONS)
     server.add_tool(get_job_result, annotations=READONLY_ANNOTATIONS)
     server.add_tool(list_jobs, annotations=READONLY_ANNOTATIONS)
+    server.add_tool(summarize_failures, annotations=READONLY_ANNOTATIONS)

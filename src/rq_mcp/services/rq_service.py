@@ -41,9 +41,34 @@ _LISTABLE_STATUSES = (
 # queue's own Redis list (queue.count), not a registry.
 _QUEUE_REGISTRY_STATUSES = tuple(s for s in _LISTABLE_STATUSES if s is not JobStatus.QUEUED)
 
+# Bound on how many failed jobs summarize_failures will scan, independent
+# of the list-tool MAX_LIMIT (its output is aggregated, not paginated).
+_MAX_FAILURE_SCAN = 1000
+
 
 def _isoformat(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
+
+
+def _parse_exception_type(exc_string: str | None) -> str:
+    """Best-effort exception class name from an RQ traceback string.
+
+    RQ stores the raw traceback text (`Result.exc_string`), not a
+    structured exception class -- this takes the traceback's last
+    non-empty line ("ExceptionType: message", by Python convention) and
+    splits off the type name. Falls back to "Unknown" / the raw line
+    when that convention doesn't hold (no result yet, or an exception
+    raised with no message and no colon).
+    """
+    if not exc_string:
+        return "Unknown"
+    lines = [line for line in exc_string.strip().splitlines() if line.strip()]
+    if not lines:
+        return "Unknown"
+    last_line = lines[-1].strip()
+    if ": " in last_line:
+        return last_line.split(": ", 1)[0]
+    return last_line
 
 
 class RQService:
@@ -281,6 +306,59 @@ class RQService:
             "jobs": summaries,
         }
         return cap_list_response(payload, "jobs")
+
+    def summarize_failures(self, queue_name: str, limit: int = 200) -> dict[str, Any]:
+        """Group a queue's failed jobs by function name + exception type.
+
+        `limit` bounds how many failed jobs are scanned (a registry read
+        via `get_job_ids`, never unbounded) to build the summary -- it is
+        not the number of groups returned, and is distinct from list
+        tools' offset/limit page-size convention since this tool's output
+        is aggregated and typically far smaller than `limit`.
+        """
+        limit = max(1, min(limit, _MAX_FAILURE_SCAN))
+        queue = Queue(queue_name, connection=self._redis)
+        job_ids = queue.failed_job_registry.get_job_ids(0, limit - 1)
+        jobs = Job.fetch_many(job_ids, connection=self._redis)
+
+        groups: dict[tuple[str, str], dict[str, Any]] = {}
+        for job in jobs:
+            if job is None:
+                continue
+            latest_result = job.latest_result()
+            exc_string = latest_result.exc_string if latest_result is not None else None
+            exc_type = _parse_exception_type(exc_string)
+            key = (job.func_name, exc_type)
+            ended_at = job.ended_at
+
+            group = groups.get(key)
+            if group is None:
+                group = {
+                    "func_name": job.func_name,
+                    "exc_type": exc_type,
+                    "count": 0,
+                    "example_job_id": job.id,
+                    "first_failure_at": ended_at,
+                    "last_failure_at": ended_at,
+                }
+                groups[key] = group
+
+            group["count"] += 1
+            if ended_at is not None:
+                if group["first_failure_at"] is None or ended_at < group["first_failure_at"]:
+                    group["first_failure_at"] = ended_at
+                if group["last_failure_at"] is None or ended_at > group["last_failure_at"]:
+                    group["last_failure_at"] = ended_at
+
+        failures = [
+            {
+                **group,
+                "first_failure_at": _isoformat(group["first_failure_at"]),
+                "last_failure_at": _isoformat(group["last_failure_at"]),
+            }
+            for group in groups.values()
+        ]
+        return {"queue": queue_name, "scanned": len(job_ids), "failures": failures}
 
     def list_workers(self) -> list[dict[str, Any]]:
         """Return summaries for every currently registered worker."""
