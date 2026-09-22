@@ -7,7 +7,7 @@ This module owns all Redis/RQ business logic. MCP tools should call into
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import redis
@@ -23,6 +23,7 @@ from rq_mcp.config import (
     DEFAULT_OLDEST_JOB_THRESHOLD_S,
     DEFAULT_WORKER_TTL_S,
 )
+from rq_mcp.services.audit import log_action
 from rq_mcp.services.helpers import (
     MAX_FIELD_BYTES,
     cap_list_response,
@@ -119,6 +120,90 @@ class RQService:
 
     def _whitelisted_names(self) -> set[str]:
         return {entry["name"] for entry in self.list_task_functions()}
+
+    def enqueue_task(
+        self,
+        queue_name: str,
+        func_name: str,
+        args: list[Any] | None = None,
+        kwargs: dict[str, Any] | None = None,
+        job_timeout: int | None = None,
+        result_ttl: int | None = None,
+        at: str | None = None,
+        in_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """Enqueue a whitelisted function by dotted name.
+
+        `func_name` must be present in the whitelist loaded via
+        `list_task_functions()`; this service never imports or calls it
+        directly -- the dotted-path string is handed straight to RQ,
+        which resolves and executes it later inside a worker process. At
+        most one of `at` (ISO 8601 datetime) or `in_seconds` (relative
+        delay) may be given; omitting both enqueues immediately.
+        """
+        audit_details = {
+            "queue": queue_name,
+            "func_name": func_name,
+            "at": at,
+            "in_seconds": in_seconds,
+        }
+
+        if at is not None and in_seconds is not None:
+            log_action(
+                "enqueue_task",
+                None,
+                {**audit_details, "rejected": "both 'at' and 'in_seconds' given"},
+            )
+            raise ValueError("Provide at most one of 'at' or 'in_seconds', not both.")
+        if func_name not in self._whitelisted_names():
+            log_action("enqueue_task", None, {**audit_details, "rejected": "not whitelisted"})
+            raise ValueError(f"Function {func_name!r} is not in the enqueue whitelist.")
+
+        queue = Queue(queue_name, connection=self._redis)
+        call_args = list(args) if args else []
+        call_kwargs = dict(kwargs) if kwargs else {}
+
+        if at is not None:
+            try:
+                at_dt = datetime.fromisoformat(at)
+            except ValueError as exc:
+                log_action(
+                    "enqueue_task", None, {**audit_details, "rejected": f"invalid at: {exc}"}
+                )
+                raise ValueError(f"Invalid 'at' datetime {at!r}: {exc}") from exc
+            job = queue.enqueue_at(
+                at_dt,
+                func_name,
+                args=call_args,
+                kwargs=call_kwargs,
+                job_timeout=job_timeout,
+                result_ttl=result_ttl,
+            )
+        elif in_seconds is not None:
+            job = queue.enqueue_in(
+                timedelta(seconds=in_seconds),
+                func_name,
+                args=call_args,
+                kwargs=call_kwargs,
+                job_timeout=job_timeout,
+                result_ttl=result_ttl,
+            )
+        else:
+            job = queue.enqueue_call(
+                func=func_name,
+                args=call_args,
+                kwargs=call_kwargs,
+                timeout=job_timeout,
+                result_ttl=result_ttl,
+            )
+
+        log_action("enqueue_task", job.id, audit_details)
+        return {
+            "id": job.id,
+            "queue": queue_name,
+            "func_name": func_name,
+            "status": job.get_status(refresh=False).value,
+        }
 
     def get_info(self) -> dict[str, Any]:
         """Return basic information about the Redis/RQ environment."""

@@ -1127,3 +1127,106 @@ def test_list_task_functions_loads_from_configured_path(tmp_path) -> None:
     result = service.list_task_functions()
 
     assert result == [{"name": "tasks.add", "description": "", "args": []}]
+
+
+def _service_with_whitelist(tmp_path, *names: str) -> RQService:
+    toml_file = tmp_path / "whitelist.toml"
+    toml_file.write_text("\n".join(f'[[functions]]\nname = "{n}"\n' for n in names))
+    with patch("rq_mcp.services.rq_service.redis.from_url") as from_url:
+        from_url.return_value = MagicMock()
+        return RQService(REDIS_URL, task_whitelist_path=str(toml_file))
+
+
+def test_enqueue_task_rejects_non_whitelisted_function(tmp_path) -> None:
+    service = _service_with_whitelist(tmp_path, "tasks.add")
+
+    with pytest.raises(ValueError, match="not in the enqueue whitelist"):
+        service.enqueue_task("default", "tasks.danger")
+
+
+def test_enqueue_task_audit_logs_rejected_attempt(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    service = _service_with_whitelist(tmp_path, "tasks.add")
+
+    with (
+        caplog.at_level(logging.INFO, logger="rq_mcp.audit"),
+        pytest.raises(ValueError),
+    ):
+        service.enqueue_task("default", "tasks.danger")
+
+    assert len(caplog.records) == 1
+    assert "rejected" in caplog.records[0].message
+
+
+def test_enqueue_task_rejects_both_at_and_in_seconds(tmp_path) -> None:
+    service = _service_with_whitelist(tmp_path, "tasks.add")
+
+    with pytest.raises(ValueError, match="at most one"):
+        service.enqueue_task("default", "tasks.add", at="2026-01-01T00:00:00+00:00", in_seconds=5)
+
+
+def test_enqueue_task_rejects_invalid_at(tmp_path) -> None:
+    service = _service_with_whitelist(tmp_path, "tasks.add")
+
+    with pytest.raises(ValueError, match="Invalid 'at' datetime"):
+        service.enqueue_task("default", "tasks.add", at="not-a-datetime")
+
+
+def test_enqueue_task_enqueues_immediately_when_whitelisted(tmp_path) -> None:
+    service = _service_with_whitelist(tmp_path, "tasks.add")
+
+    fake_job = MagicMock()
+    fake_job.id = "job-1"
+    fake_job.get_status.return_value = JobStatus.QUEUED
+    fake_queue = MagicMock()
+    fake_queue.enqueue_call.return_value = fake_job
+
+    with patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue):
+        result = service.enqueue_task(
+            "default", "tasks.add", args=[2, 3], kwargs={}, job_timeout=60
+        )
+
+    fake_queue.enqueue_call.assert_called_once_with(
+        func="tasks.add", args=[2, 3], kwargs={}, timeout=60, result_ttl=None
+    )
+    assert result == {
+        "id": "job-1",
+        "queue": "default",
+        "func_name": "tasks.add",
+        "status": "queued",
+    }
+
+
+def test_enqueue_task_schedules_at_absolute_time(tmp_path) -> None:
+    service = _service_with_whitelist(tmp_path, "tasks.add")
+
+    fake_job = MagicMock()
+    fake_job.id = "job-2"
+    fake_job.get_status.return_value = JobStatus.SCHEDULED
+    fake_queue = MagicMock()
+    fake_queue.enqueue_at.return_value = fake_job
+
+    with patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue):
+        result = service.enqueue_task("default", "tasks.add", at="2026-01-01T12:00:00+00:00")
+
+    assert fake_queue.enqueue_at.call_args.args[0] == datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    assert result["status"] == "scheduled"
+
+
+def test_enqueue_task_schedules_in_seconds(tmp_path) -> None:
+    service = _service_with_whitelist(tmp_path, "tasks.add")
+
+    fake_job = MagicMock()
+    fake_job.id = "job-3"
+    fake_job.get_status.return_value = JobStatus.SCHEDULED
+    fake_queue = MagicMock()
+    fake_queue.enqueue_in.return_value = fake_job
+
+    with patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue):
+        service.enqueue_task("default", "tasks.add", in_seconds=30)
+
+    fake_queue.enqueue_in.assert_called_once()
+    assert fake_queue.enqueue_in.call_args.args[0] == timedelta(seconds=30)
