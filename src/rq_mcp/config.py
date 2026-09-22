@@ -37,6 +37,7 @@ class Settings:
     worker_ttl_s: int
     oldest_job_threshold_s: int
     high_failure_threshold: int
+    task_whitelist_path: str | None
 
 
 def get_settings() -> Settings:
@@ -58,4 +59,5 @@ def get_settings() -> Settings:
         high_failure_threshold=int(
             os.environ.get("RQ_MCP_HIGH_FAILURE_THRESHOLD", DEFAULT_HIGH_FAILURE_THRESHOLD)
         ),
+        task_whitelist_path=os.environ.get("RQ_MCP_TASK_WHITELIST"),
     )

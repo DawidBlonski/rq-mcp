@@ -1109,3 +1109,21 @@ def test_health_check_detects_redis_eviction_risk_from_evicted_keys() -> None:
 
     finding = next(f for f in result["findings"] if f["code"] == "REDIS_EVICTION_RISK")
     assert finding["details"]["evicted_keys"] == 3
+
+
+def test_list_task_functions_returns_empty_without_whitelist_path() -> None:
+    service = make_service()
+    assert service.list_task_functions() == []
+
+
+def test_list_task_functions_loads_from_configured_path(tmp_path) -> None:
+    toml_file = tmp_path / "whitelist.toml"
+    toml_file.write_text('[[functions]]\nname = "tasks.add"\n')
+
+    with patch("rq_mcp.services.rq_service.redis.from_url") as from_url:
+        from_url.return_value = MagicMock()
+        service = RQService(REDIS_URL, task_whitelist_path=str(toml_file))
+
+    result = service.list_task_functions()
+
+    assert result == [{"name": "tasks.add", "description": "", "args": []}]

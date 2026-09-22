@@ -12,6 +12,7 @@ from rq_mcp.tools.jobs import register_job_tools
 from rq_mcp.tools.queues import register_queue_tools
 from rq_mcp.tools.system import register_system_tools
 from rq_mcp.tools.workers import register_worker_tools
+from rq_mcp.tools.write import register_write_tools
 
 
 def create_server() -> MCPServer:
@@ -22,6 +23,7 @@ def create_server() -> MCPServer:
         worker_ttl_s=settings.worker_ttl_s,
         oldest_job_threshold_s=settings.oldest_job_threshold_s,
         high_failure_threshold=settings.high_failure_threshold,
+        task_whitelist_path=settings.task_whitelist_path,
     )
 
     server = MCPServer(name="rq-mcp")
@@ -30,6 +32,7 @@ def create_server() -> MCPServer:
     register_job_tools(server, service)
     register_worker_tools(server, service)
     register_health_tools(server, service)
+    register_write_tools(server, service, settings.mode)
     register_prompts(server)
     return server
 

@@ -1,0 +1,28 @@
+# Example task whitelist for enqueue_task (write mode).
+#
+# Usage:
+#   export RQ_MCP_MODE=write
+#   export RQ_MCP_TASK_WHITELIST=examples/task_whitelist.toml
+#
+# Only functions listed here can be enqueued via enqueue_task -- it never
+# imports or executes anything outside this whitelist.
+
+[[functions]]
+name = "tasks.add"
+description = "Add two integers"
+
+  [[functions.args]]
+  name = "a"
+  type = "int"
+
+  [[functions.args]]
+  name = "b"
+  type = "int"
+
+[[functions]]
+name = "tasks.slow_task"
+description = "Sleep for the given number of seconds, then return a message"
+
+  [[functions.args]]
+  name = "seconds"
+  type = "float"

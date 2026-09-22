@@ -31,6 +31,7 @@ from rq_mcp.services.helpers import (
     tool_error,
     truncate_value,
 )
+from rq_mcp.services.whitelist import load_whitelist
 
 _LISTABLE_STATUSES = (
     JobStatus.QUEUED,
@@ -98,12 +99,26 @@ class RQService:
         worker_ttl_s: int = DEFAULT_WORKER_TTL_S,
         oldest_job_threshold_s: int = DEFAULT_OLDEST_JOB_THRESHOLD_S,
         high_failure_threshold: int = DEFAULT_HIGH_FAILURE_THRESHOLD,
+        task_whitelist_path: str | None = None,
     ) -> None:
         self._redis_url = redis_url
         self._redis: Redis = redis.from_url(redis_url)
         self._worker_ttl_s = worker_ttl_s
         self._oldest_job_threshold_s = oldest_job_threshold_s
         self._high_failure_threshold = high_failure_threshold
+        self._task_whitelist_path = task_whitelist_path
+
+    def list_task_functions(self) -> list[dict[str, Any]]:
+        """Return the enqueue-able function whitelist (name, description, args).
+
+        Re-reads the whitelist file on every call (no caching) so it can
+        be edited without restarting the server; this is called rarely
+        enough that the file I/O cost doesn't matter.
+        """
+        return load_whitelist(self._task_whitelist_path)
+
+    def _whitelisted_names(self) -> set[str]:
+        return {entry["name"] for entry in self.list_task_functions()}
 
     def get_info(self) -> dict[str, Any]:
         """Return basic information about the Redis/RQ environment."""

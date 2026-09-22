@@ -35,6 +35,20 @@ def test_get_settings_reads_thresholds(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.high_failure_threshold == 333
 
 
+def test_get_settings_task_whitelist_path_defaults_to_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RQ_MCP_TASK_WHITELIST", raising=False)
+    settings = get_settings()
+    assert settings.task_whitelist_path is None
+
+
+def test_get_settings_reads_task_whitelist_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RQ_MCP_TASK_WHITELIST", "/tmp/whitelist.toml")
+    settings = get_settings()
+    assert settings.task_whitelist_path == "/tmp/whitelist.toml"
+
+
 @pytest.mark.parametrize(
     ("current", "required", "expected"),
     [
@@ -60,6 +74,7 @@ def test_settings_is_frozen() -> None:
         worker_ttl_s=1,
         oldest_job_threshold_s=1,
         high_failure_threshold=1,
+        task_whitelist_path=None,
     )
     with pytest.raises(AttributeError):
         settings.redis_url = "redis://y"  # type: ignore[misc]
