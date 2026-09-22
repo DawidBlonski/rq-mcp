@@ -14,7 +14,7 @@ import redis
 import rq
 from redis import Redis
 from rq import Queue, Worker
-from rq.exceptions import DeserializationError, NoSuchJobError
+from rq.exceptions import DeserializationError, InvalidJobOperation, NoSuchJobError
 from rq.job import Job, JobStatus
 from rq.results import Result
 
@@ -203,6 +203,102 @@ class RQService:
             "queue": queue_name,
             "func_name": func_name,
             "status": job.get_status(refresh=False).value,
+        }
+
+    def requeue_job(self, job_id: str) -> dict[str, Any]:
+        """Requeue a single failed job. Raises ValueError if it isn't failed."""
+        try:
+            job = Job.fetch(job_id, connection=self._redis)
+        except NoSuchJobError as exc:
+            raise ValueError(f"Job {job_id!r} not found") from exc
+
+        # Checked up front (rather than relying on the exception below)
+        # because RQ's own InvalidJobOperation here carries no message
+        # (raised bare on a failed `ZREM`) -- str(exc) is "".
+        status = job.get_status(refresh=False)
+        if status is not JobStatus.FAILED:
+            log_action("requeue_job", job_id, {"rejected": f"status is {status.value!r}"})
+            raise ValueError(
+                f"Cannot requeue job {job_id!r}: status is {status.value!r} (must be 'failed')"
+            )
+
+        try:
+            job.requeue()
+        except InvalidJobOperation as exc:
+            log_action("requeue_job", job_id, {"rejected": "requeue failed unexpectedly"})
+            raise ValueError(f"Cannot requeue job {job_id!r}: {exc or 'requeue failed'}") from exc
+
+        log_action("requeue_job", job_id, {})
+        return {"id": job_id, "status": job.get_status(refresh=True).value}
+
+    def requeue_failed(
+        self,
+        queue_name: str,
+        func_name: str | None = None,
+        exc_type: str | None = None,
+        limit: int = 200,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Bulk-requeue a queue's failed jobs, optionally filtered by
+        function name and/or exception type (AND'd together).
+
+        `dry_run=True` (the default) only reports what *would* be
+        requeued -- pass `dry_run=False` to actually requeue. `limit`
+        bounds the failed-registry scan (see `summarize_failures`), not
+        the number of jobs requeued.
+        """
+        limit = max(1, min(limit, _MAX_FAILURE_SCAN))
+        queue = Queue(queue_name, connection=self._redis)
+        job_ids = queue.failed_job_registry.get_job_ids(0, limit - 1)
+        jobs = Job.fetch_many(job_ids, connection=self._redis)
+
+        matched = []
+        for job in jobs:
+            if job is None:
+                continue
+            if func_name is not None and job.func_name != func_name:
+                continue
+            if exc_type is not None:
+                latest_result = job.latest_result()
+                exc_string = latest_result.exc_string if latest_result is not None else None
+                if _parse_exception_type(exc_string) != exc_type:
+                    continue
+            matched.append(job)
+
+        audit_details = {
+            "queue": queue_name,
+            "func_name": func_name,
+            "exc_type": exc_type,
+            "dry_run": dry_run,
+            "matched": len(matched),
+        }
+
+        if dry_run:
+            log_action("requeue_failed", None, audit_details)
+            return {
+                "queue": queue_name,
+                "dry_run": True,
+                "matched": len(matched),
+                "job_ids": [job.id for job in matched],
+            }
+
+        requeued_ids = []
+        for job in matched:
+            try:
+                job.requeue()
+                requeued_ids.append(job.id)
+            except InvalidJobOperation:
+                # Raced with something else (e.g. already requeued) between
+                # the scan above and this call -- skip, don't fail the batch.
+                continue
+
+        log_action("requeue_failed", None, {**audit_details, "requeued": len(requeued_ids)})
+        return {
+            "queue": queue_name,
+            "dry_run": False,
+            "matched": len(matched),
+            "requeued": len(requeued_ids),
+            "job_ids": requeued_ids,
         }
 
     def get_info(self) -> dict[str, Any]:

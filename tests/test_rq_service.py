@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import redis as redis_module
-from rq.exceptions import DeserializationError, NoSuchJobError
+from rq.exceptions import DeserializationError, InvalidJobOperation, NoSuchJobError
 from rq.job import JobStatus
 from rq.results import Result
 
@@ -1230,3 +1230,158 @@ def test_enqueue_task_schedules_in_seconds(tmp_path) -> None:
 
     fake_queue.enqueue_in.assert_called_once()
     assert fake_queue.enqueue_in.call_args.args[0] == timedelta(seconds=30)
+
+
+def test_requeue_job_returns_none_error_when_job_does_not_exist() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", side_effect=NoSuchJobError("nope")):
+        with pytest.raises(ValueError, match="not found"):
+            service.requeue_job("missing")
+
+
+def test_requeue_job_requeues_a_failed_job() -> None:
+    service = make_service()
+
+    fake_job = MagicMock()
+    # First call is the pre-check (refresh=False, must be 'failed');
+    # second is the post-requeue status read (refresh=True).
+    fake_job.get_status.side_effect = [JobStatus.FAILED, JobStatus.QUEUED]
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job):
+        result = service.requeue_job("job-1")
+
+    fake_job.requeue.assert_called_once()
+    assert result == {"id": "job-1", "status": "queued"}
+
+
+def test_requeue_job_rejects_job_not_in_failed_status() -> None:
+    service = make_service()
+
+    fake_job = MagicMock()
+    fake_job.get_status.return_value = JobStatus.QUEUED
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job):
+        with pytest.raises(ValueError, match="must be 'failed'"):
+            service.requeue_job("job-1")
+
+    fake_job.requeue.assert_not_called()
+
+
+def test_requeue_job_wraps_unexpected_invalid_job_operation() -> None:
+    """If RQ's requeue() still raises InvalidJobOperation despite our
+    status pre-check (e.g. a race), it's wrapped as a ValueError too --
+    RQ's exception here carries no message, so we don't rely on str(exc)."""
+    service = make_service()
+
+    fake_job = MagicMock()
+    fake_job.get_status.return_value = JobStatus.FAILED
+    fake_job.requeue.side_effect = InvalidJobOperation()
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job):
+        with pytest.raises(ValueError, match="Cannot requeue"):
+            service.requeue_job("job-1")
+
+
+def _fake_failing_job_for_requeue(job_id: str, func_name: str, exc_string: str | None) -> MagicMock:
+    job = MagicMock()
+    job.id = job_id
+    job.func_name = func_name
+    job.latest_result.return_value = (
+        MagicMock(exc_string=exc_string) if exc_string is not None else None
+    )
+    return job
+
+
+def test_requeue_failed_dry_run_does_not_mutate() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = ["a", "b"]
+    fake_queue = MagicMock()
+    fake_queue.failed_job_registry = fake_registry
+
+    jobs = [
+        _fake_failing_job_for_requeue("a", "tasks.add", "RuntimeError: boom"),
+        _fake_failing_job_for_requeue("b", "tasks.add", "RuntimeError: boom"),
+    ]
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=jobs),
+    ):
+        result = service.requeue_failed("default")
+
+    assert result["dry_run"] is True
+    assert result["matched"] == 2
+    assert result["job_ids"] == ["a", "b"]
+    for job in jobs:
+        job.requeue.assert_not_called()
+
+
+def test_requeue_failed_real_run_requeues_matching_jobs() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = ["a", "b"]
+    fake_queue = MagicMock()
+    fake_queue.failed_job_registry = fake_registry
+
+    jobs = [
+        _fake_failing_job_for_requeue("a", "tasks.add", "RuntimeError: boom"),
+        _fake_failing_job_for_requeue("b", "tasks.other", "ValueError: bad"),
+    ]
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=jobs),
+    ):
+        result = service.requeue_failed("default", func_name="tasks.add", dry_run=False)
+
+    assert result["dry_run"] is False
+    assert result["matched"] == 1
+    assert result["requeued"] == 1
+    assert result["job_ids"] == ["a"]
+    jobs[0].requeue.assert_called_once()
+    jobs[1].requeue.assert_not_called()
+
+
+def test_requeue_failed_filters_by_exc_type() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = ["a", "b"]
+    fake_queue = MagicMock()
+    fake_queue.failed_job_registry = fake_registry
+
+    jobs = [
+        _fake_failing_job_for_requeue("a", "tasks.add", "RuntimeError: boom"),
+        _fake_failing_job_for_requeue("b", "tasks.add", "ValueError: bad"),
+    ]
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=jobs),
+    ):
+        result = service.requeue_failed("default", exc_type="ValueError")
+
+    assert result["matched"] == 1
+    assert result["job_ids"] == ["b"]
+
+
+def test_requeue_failed_empty_when_no_matches() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = []
+    fake_queue = MagicMock()
+    fake_queue.failed_job_registry = fake_registry
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=[]),
+    ):
+        result = service.requeue_failed("default")
+
+    assert result["matched"] == 0
+    assert result["job_ids"] == []

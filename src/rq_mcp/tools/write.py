@@ -59,5 +59,33 @@ def register_write_tools(server: MCPServer, service: RQService, mode: Mode) -> N
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
+    def requeue_job(job_id: str) -> dict[str, Any]:
+        """Requeue a single failed job by ID.
+
+        Rejects (as a tool error) if the job isn't currently in `failed`
+        status.
+        """
+        try:
+            return service.requeue_job(job_id)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+    def requeue_failed(
+        queue_name: str,
+        func_name: str | None = None,
+        exc_type: str | None = None,
+        limit: int = 200,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Bulk-requeue a queue's failed jobs, optionally filtered by function/exception type.
+
+        `dry_run` defaults to `True` -- it only reports which jobs *would*
+        be requeued (up to `limit`, default 200) without changing
+        anything. Pass `dry_run=False` to actually requeue them.
+        """
+        return service.requeue_failed(queue_name, func_name, exc_type, limit, dry_run)
+
     server.add_tool(list_task_functions, annotations=READONLY_ANNOTATIONS)
     server.add_tool(enqueue_task, annotations=WRITE_ANNOTATIONS)
+    server.add_tool(requeue_job, annotations=WRITE_ANNOTATIONS)
+    server.add_tool(requeue_failed, annotations=WRITE_ANNOTATIONS)
