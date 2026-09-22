@@ -5,6 +5,7 @@ from __future__ import annotations
 from mcp.server.mcpserver import MCPServer
 
 from rq_mcp.config import get_settings
+from rq_mcp.prompts import register_prompts
 from rq_mcp.services.rq_service import RQService
 from rq_mcp.tools.health import register_health_tools
 from rq_mcp.tools.jobs import register_job_tools
@@ -29,6 +30,7 @@ def create_server() -> MCPServer:
     register_job_tools(server, service)
     register_worker_tools(server, service)
     register_health_tools(server, service)
+    register_prompts(server)
     return server
 
 
