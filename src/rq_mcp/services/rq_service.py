@@ -50,6 +50,12 @@ def _isoformat(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
 
+def _heartbeat_age_s(last_heartbeat: datetime | None) -> float | None:
+    if last_heartbeat is None:
+        return None
+    return (datetime.now(UTC) - last_heartbeat).total_seconds()
+
+
 def _parse_exception_type(exc_string: str | None) -> str:
     """Best-effort exception class name from an RQ traceback string.
 
@@ -360,9 +366,14 @@ class RQService:
         ]
         return {"queue": queue_name, "scanned": len(job_ids), "failures": failures}
 
-    def list_workers(self) -> list[dict[str, Any]]:
-        """Return summaries for every currently registered worker."""
-        workers = Worker.all(connection=self._redis)
+    def list_workers(self, queue_name: str | None = None) -> list[dict[str, Any]]:
+        """Return summaries for every currently registered worker.
+
+        If `queue_name` is given, only workers listening to that queue are
+        returned (via RQ's own `Worker.all(queue=...)` filter).
+        """
+        queue = Queue(queue_name, connection=self._redis) if queue_name is not None else None
+        workers = Worker.all(connection=self._redis, queue=queue)
         return [
             {
                 "name": worker.name,
@@ -372,6 +383,8 @@ class RQService:
                 # populated by Worker.all()/refresh(), so this is an extra
                 # round trip per worker (unavoidable with this RQ version).
                 "current_job_id": worker.get_current_job_id(),
+                "last_heartbeat": _isoformat(worker.last_heartbeat),
+                "last_heartbeat_age_s": _heartbeat_age_s(worker.last_heartbeat),
                 "successful_job_count": worker.successful_job_count,
                 "failed_job_count": worker.failed_job_count,
             }
@@ -395,6 +408,7 @@ class RQService:
             "current_job_id": worker.get_current_job_id(),
             "birth_date": _isoformat(worker.birth_date),
             "last_heartbeat": _isoformat(worker.last_heartbeat),
+            "last_heartbeat_age_s": _heartbeat_age_s(worker.last_heartbeat),
             "successful_job_count": worker.successful_job_count,
             "failed_job_count": worker.failed_job_count,
             "total_working_time": worker.total_working_time,

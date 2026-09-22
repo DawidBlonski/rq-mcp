@@ -612,12 +612,19 @@ def test_summarize_failures_handles_missing_result() -> None:
     assert result["failures"][0]["first_failure_at"] is None
 
 
-def _fake_worker(name: str, *, state: str = "idle", current_job_id: str | None = None) -> MagicMock:
+def _fake_worker(
+    name: str,
+    *,
+    state: str = "idle",
+    current_job_id: str | None = None,
+    last_heartbeat: datetime | None = None,
+) -> MagicMock:
     worker = MagicMock()
     worker.name = name
     worker.get_state.return_value = state
     worker.queue_names.return_value = ["default"]
     worker.get_current_job_id.return_value = current_job_id
+    worker.last_heartbeat = last_heartbeat or (datetime.now(UTC) - timedelta(seconds=5))
     worker.successful_job_count = 3
     worker.failed_job_count = 1
     return worker
@@ -632,14 +639,12 @@ def test_list_workers_returns_summaries_for_each_worker() -> None:
         result = service.list_workers()
 
     assert len(result) == 2
-    assert result[0] == {
-        "name": "w1",
-        "state": "idle",
-        "queue_names": ["default"],
-        "current_job_id": None,
-        "successful_job_count": 3,
-        "failed_job_count": 1,
-    }
+    assert result[0]["name"] == "w1"
+    assert result[0]["state"] == "idle"
+    assert result[0]["queue_names"] == ["default"]
+    assert result[0]["current_job_id"] is None
+    assert result[0]["successful_job_count"] == 3
+    assert result[0]["failed_job_count"] == 1
     assert result[1]["name"] == "w2"
     assert result[1]["state"] == "busy"
     assert result[1]["current_job_id"] == "job-9"
@@ -677,6 +682,41 @@ def test_list_workers_current_job_id_none_when_idle() -> None:
     assert result[0]["current_job_id"] is None
 
 
+def test_list_workers_includes_heartbeat_age() -> None:
+    service = make_service()
+
+    workers = [_fake_worker("w1", last_heartbeat=datetime.now(UTC) - timedelta(seconds=30))]
+
+    with patch("rq_mcp.services.rq_service.Worker.all", return_value=workers):
+        result = service.list_workers()
+
+    assert result[0]["last_heartbeat_age_s"] == pytest.approx(30, abs=2)
+
+
+def test_list_workers_filters_by_queue() -> None:
+    service = make_service()
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue") as queue_cls,
+        patch("rq_mcp.services.rq_service.Worker.all", return_value=[]) as worker_all,
+    ):
+        fake_queue = MagicMock()
+        queue_cls.return_value = fake_queue
+        service.list_workers("reports")
+
+    queue_cls.assert_called_once_with("reports", connection=service._redis)
+    worker_all.assert_called_once_with(connection=service._redis, queue=fake_queue)
+
+
+def test_list_workers_no_queue_filter_by_default() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.Worker.all", return_value=[]) as worker_all:
+        service.list_workers()
+
+    worker_all.assert_called_once_with(connection=service._redis, queue=None)
+
+
 def test_get_worker_returns_none_when_worker_does_not_exist() -> None:
     service = make_service()
 
@@ -697,8 +737,8 @@ def test_get_worker_returns_full_details_for_existing_worker() -> None:
     fake_worker.pid = 123
     fake_worker.queue_names.return_value = ["default", "reports"]
     fake_worker.get_current_job_id.return_value = None
-    fake_worker.birth_date = datetime(2026, 1, 1, 9, 0, 0)
-    fake_worker.last_heartbeat = datetime(2026, 1, 1, 10, 0, 0)
+    fake_worker.birth_date = datetime(2026, 1, 1, 9, 0, 0, tzinfo=UTC)
+    fake_worker.last_heartbeat = datetime.now(UTC) - timedelta(seconds=42)
     fake_worker.successful_job_count = 5
     fake_worker.failed_job_count = 0
     fake_worker.total_working_time = 12.5
@@ -706,20 +746,18 @@ def test_get_worker_returns_full_details_for_existing_worker() -> None:
     with patch("rq_mcp.services.rq_service.Worker.find_by_key", return_value=fake_worker):
         worker = service.get_worker("w1")
 
-    assert worker == {
-        "name": "w1",
-        "state": "idle",
-        "hostname": "host1",
-        "ip_address": "127.0.0.1",
-        "pid": 123,
-        "queue_names": ["default", "reports"],
-        "current_job_id": None,
-        "birth_date": "2026-01-01T09:00:00",
-        "last_heartbeat": "2026-01-01T10:00:00",
-        "successful_job_count": 5,
-        "failed_job_count": 0,
-        "total_working_time": 12.5,
-    }
+    assert worker["name"] == "w1"
+    assert worker["state"] == "idle"
+    assert worker["hostname"] == "host1"
+    assert worker["ip_address"] == "127.0.0.1"
+    assert worker["pid"] == 123
+    assert worker["queue_names"] == ["default", "reports"]
+    assert worker["current_job_id"] is None
+    assert worker["birth_date"] == "2026-01-01T09:00:00+00:00"
+    assert worker["last_heartbeat_age_s"] == pytest.approx(42, abs=2)
+    assert worker["successful_job_count"] == 5
+    assert worker["failed_job_count"] == 0
+    assert worker["total_working_time"] == 12.5
 
 
 def test_get_worker_uses_correct_redis_key_prefix() -> None:
