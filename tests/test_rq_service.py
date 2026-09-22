@@ -1484,3 +1484,144 @@ def test_stop_running_job_wraps_invalid_job_operation_from_rq() -> None:
     ):
         with pytest.raises(ValueError, match="Cannot stop"):
             service.stop_running_job("job-1")
+
+
+def test_delete_job_returns_error_when_job_does_not_exist() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", side_effect=NoSuchJobError("nope")):
+        with pytest.raises(ValueError, match="not found"):
+            service.delete_job("missing")
+
+
+def test_delete_job_refused_without_confirm_or_dry_run() -> None:
+    service = make_service()
+
+    fake_job = MagicMock()
+    with patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job):
+        with pytest.raises(ValueError, match="requires confirm=True"):
+            service.delete_job("job-1")
+
+    fake_job.delete.assert_not_called()
+
+
+def test_delete_job_dry_run_does_not_mutate() -> None:
+    service = make_service()
+
+    fake_job = MagicMock()
+    with patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job):
+        result = service.delete_job("job-1", dry_run=True)
+
+    fake_job.delete.assert_not_called()
+    assert result == {"id": "job-1", "dry_run": True, "would_delete": 1}
+
+
+def test_delete_job_confirmed_deletes() -> None:
+    service = make_service()
+
+    fake_job = MagicMock()
+    with patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job):
+        result = service.delete_job("job-1", confirm=True)
+
+    fake_job.delete.assert_called_once()
+    assert result == {"id": "job-1", "deleted": True}
+
+
+def _fake_admin_queue(name: str = "default", *, count: int = 0) -> MagicMock:
+    queue = MagicMock()
+    queue.name = name
+    queue.count = count
+    for status in ("started", "finished", "failed", "deferred", "scheduled", "canceled"):
+        registry = MagicMock()
+        registry.get_job_ids.return_value = []
+        setattr(queue, f"{status}_job_registry", registry)
+    return queue
+
+
+def test_clear_registry_rejects_invalid_status() -> None:
+    service = make_service()
+
+    with pytest.raises(ValueError, match="Invalid status"):
+        service.clear_registry("default", "queued")
+
+
+def test_clear_registry_refused_without_confirm_or_dry_run() -> None:
+    service = make_service()
+
+    fake_queue = _fake_admin_queue()
+    fake_queue.failed_job_registry.get_job_ids.return_value = ["a", "b"]
+
+    with patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue):
+        with pytest.raises(ValueError, match="requires confirm=True"):
+            service.clear_registry("default", "failed")
+
+    fake_queue.failed_job_registry.remove.assert_not_called()
+
+
+def test_clear_registry_dry_run_does_not_mutate() -> None:
+    service = make_service()
+
+    fake_queue = _fake_admin_queue()
+    fake_queue.failed_job_registry.get_job_ids.return_value = ["a", "b"]
+
+    with patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue):
+        result = service.clear_registry("default", "failed", dry_run=True)
+
+    fake_queue.failed_job_registry.remove.assert_not_called()
+    assert result == {"queue": "default", "status": "failed", "dry_run": True, "would_clear": 2}
+
+
+def test_clear_registry_confirmed_clears_matching_count() -> None:
+    service = make_service()
+
+    fake_queue = _fake_admin_queue()
+    fake_queue.failed_job_registry.get_job_ids.return_value = ["a", "b", "c"]
+
+    with patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue):
+        dry_run_result = service.clear_registry("default", "failed", dry_run=True)
+        result = service.clear_registry("default", "failed", confirm=True)
+
+    assert fake_queue.failed_job_registry.remove.call_count == 3
+    assert result["cleared"] == dry_run_result["would_clear"] == 3
+
+
+def test_empty_queue_refused_without_confirm_or_dry_run() -> None:
+    service = make_service()
+
+    fake_queue = MagicMock()
+    fake_queue.count = 5
+
+    with patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue):
+        with pytest.raises(ValueError, match="requires confirm=True"):
+            service.empty_queue("default")
+
+    fake_queue.empty.assert_not_called()
+
+
+def test_empty_queue_dry_run_does_not_mutate() -> None:
+    service = make_service()
+
+    fake_queue = MagicMock()
+    fake_queue.count = 5
+
+    with patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue):
+        result = service.empty_queue("default", dry_run=True)
+
+    fake_queue.empty.assert_not_called()
+    assert result == {"queue": "default", "dry_run": True, "would_empty": 5}
+
+
+def test_empty_queue_confirmed_empties() -> None:
+    service = make_service()
+
+    fake_queue = MagicMock()
+    fake_queue.count = 5
+    fake_queue.empty.return_value = 5
+
+    with patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue):
+        dry_run_result = service.empty_queue("default", dry_run=True)
+        result = service.empty_queue("default", confirm=True)
+
+    fake_queue.empty.assert_called_once()
+    assert result == {"queue": "default", "emptied": 5}
+    assert dry_run_result["would_empty"] == result["emptied"]

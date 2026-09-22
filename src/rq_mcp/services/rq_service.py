@@ -904,6 +904,125 @@ class RQService:
 
         return {"ok": len(findings) == 0, "findings": findings}
 
+    def delete_job(
+        self, job_id: str, confirm: bool = False, dry_run: bool = False
+    ) -> dict[str, Any]:
+        """Permanently delete a single job by ID.
+
+        `dry_run=True` reports what would be deleted without acting (no
+        `confirm` needed). Otherwise requires `confirm=True`.
+        """
+        try:
+            job = Job.fetch(job_id, connection=self._redis)
+        except NoSuchJobError as exc:
+            raise ValueError(f"Job {job_id!r} not found") from exc
+
+        if dry_run:
+            log_action("delete_job", job_id, {"dry_run": True})
+            return {"id": job_id, "dry_run": True, "would_delete": 1}
+
+        if not confirm:
+            log_action("delete_job", job_id, {"rejected": "confirm not set"})
+            raise ValueError(
+                "delete_job requires confirm=True to actually delete (or dry_run=True to preview)."
+            )
+
+        job.delete()
+        log_action("delete_job", job_id, {"deleted": True})
+        return {"id": job_id, "deleted": True}
+
+    def clear_registry(
+        self, queue_name: str, status: str, confirm: bool = False, dry_run: bool = False
+    ) -> dict[str, Any]:
+        """Permanently delete every job in one queue's status registry.
+
+        `status` must be one of the registry-backed statuses (not
+        `queued`, which is the queue's own list -- see `empty_queue` for
+        that). `dry_run=True` reports the count that would be cleared
+        without acting (no `confirm` needed). Otherwise requires
+        `confirm=True`.
+        """
+        valid = ", ".join(s.value for s in _QUEUE_REGISTRY_STATUSES)
+        try:
+            job_status = JobStatus(status)
+        except ValueError as exc:
+            raise ValueError(f"Invalid status {status!r}. Must be one of: {valid}") from exc
+        if job_status not in _QUEUE_REGISTRY_STATUSES:
+            raise ValueError(f"Invalid status {status!r}. Must be one of: {valid}")
+
+        queue = Queue(queue_name, connection=self._redis)
+        registry = getattr(queue, f"{job_status.value}_job_registry")
+        # Clearing a whole registry is inherently a full-registry
+        # operation (like Queue.empty()), so this intentionally reads
+        # every id in it rather than a bounded page -- just id strings,
+        # not job payloads, so memory stays proportional to job count.
+        job_ids = registry.get_job_ids(0, -1)
+
+        if dry_run:
+            log_action(
+                "clear_registry",
+                None,
+                {
+                    "queue": queue_name,
+                    "status": status,
+                    "dry_run": True,
+                    "would_clear": len(job_ids),
+                },
+            )
+            return {
+                "queue": queue_name,
+                "status": status,
+                "dry_run": True,
+                "would_clear": len(job_ids),
+            }
+
+        if not confirm:
+            log_action(
+                "clear_registry",
+                None,
+                {"queue": queue_name, "status": status, "rejected": "confirm not set"},
+            )
+            raise ValueError(
+                "clear_registry requires confirm=True to actually clear "
+                "(or dry_run=True to preview)."
+            )
+
+        cleared = 0
+        for job_id in job_ids:
+            registry.remove(job_id, delete_job=True)
+            cleared += 1
+
+        log_action(
+            "clear_registry", None, {"queue": queue_name, "status": status, "cleared": cleared}
+        )
+        return {"queue": queue_name, "status": status, "cleared": cleared}
+
+    def empty_queue(
+        self, queue_name: str, confirm: bool = False, dry_run: bool = False
+    ) -> dict[str, Any]:
+        """Permanently delete every queued (not yet started) job in a queue.
+
+        `dry_run=True` reports the count that would be emptied without
+        acting (no `confirm` needed). Otherwise requires `confirm=True`.
+        """
+        queue = Queue(queue_name, connection=self._redis)
+
+        if dry_run:
+            count = queue.count
+            log_action(
+                "empty_queue", None, {"queue": queue_name, "dry_run": True, "would_empty": count}
+            )
+            return {"queue": queue_name, "dry_run": True, "would_empty": count}
+
+        if not confirm:
+            log_action("empty_queue", None, {"queue": queue_name, "rejected": "confirm not set"})
+            raise ValueError(
+                "empty_queue requires confirm=True to actually empty (or dry_run=True to preview)."
+            )
+
+        emptied = queue.empty()
+        log_action("empty_queue", None, {"queue": queue_name, "emptied": emptied})
+        return {"queue": queue_name, "emptied": emptied}
+
     # Future extension points (not yet implemented):
-    # - failed job handling (retry/requeue failed jobs)
-    # - queue diagnostics (empty, drain, purge)
+    # - worker admin (shutdown_worker, suspend_workers, resume_workers) -- RQ-202
