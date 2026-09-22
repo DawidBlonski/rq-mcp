@@ -21,29 +21,64 @@ Redis
 ## Layers
 
 **`config.py`** — a frozen `Settings` dataclass built from environment
-variables. Currently just `REDIS_URL` (default `redis://localhost:6379/0`).
-`get_settings()` is the only place that reads `os.environ`.
+variables (`REDIS_URL`, `RQ_MCP_MODE`, and the three `health_check`
+thresholds — see the README's Configuration table for the full list).
+`get_settings()` is the only place that reads `os.environ`, and it's the
+only place `RQ_MCP_MODE` gets parsed into the `Mode` enum, so an invalid
+mode value fails fast at startup rather than surfacing later as a confusing
+registration bug. `mode_allows(current, required)` is the single place
+that encodes "higher modes are supersets of lower ones" — `tools/*.py`
+modules call it (once Phase 2/3 tools exist) to decide whether to register
+a tool at all, rather than each module re-implementing the comparison.
+
+**`services/helpers.py`** — shared, MCP-agnostic response-shaping used by
+`RQService` methods: `clamp_pagination` (bounds `offset`/`limit`),
+`redact` (recursively masks dict values whose key matches a
+password/secret/token/api_key/authorization pattern), `truncate_value`
+(caps a field's JSON size, returns a `truncated` flag), `cap_list_response`
+(shrinks a list field until the whole payload fits a byte budget),
+`not_found_error`/`tool_error` (structured error dicts). Kept separate
+from `rq_service.py` because these are general response-shaping rules, not
+RQ-specific logic — a future non-RQ service could reuse them unchanged.
+
+**`services/audit.py`** — `log_action(tool, job_id, details)` emits one
+structured JSON log line to a dedicated `rq_mcp.audit` logger. Not called
+by anything yet — every tool implemented so far is read-only, so there's
+nothing to audit — but it exists now so Phase 2/3 write/admin tools have
+a single, already-tested place to record what happened instead of each
+tool inventing its own logging.
 
 **`services/rq_service.py`** — `RQService` wraps the `redis`/`rq` Python
 APIs and owns all the business logic: what counts as "connected", how a
-queue's job count is derived, etc. It returns plain `dict`/`list` structures
-that are already JSON-serializable, so the tool layer doesn't need to
-transform anything.
+queue's job count is derived, which fields get redacted, etc. It returns
+plain `dict`/`list` structures that are already JSON-serializable, so the
+tool layer doesn't need to transform anything.
+
+**`tools/_annotations.py`** — shared `ToolAnnotations` presets
+(`READONLY_ANNOTATIONS`, `WRITE_ANNOTATIONS`, `DESTRUCTIVE_ANNOTATIONS`),
+so every tool's `readOnlyHint`/`destructiveHint`/etc. come from one place
+instead of being hand-typed per tool.
 
 **`tools/*.py`** — one `register_*_tools(server, service)` function per
-topic (currently `tools/system.py`, `tools/jobs.py`, and `tools/workers.py`).
-Each tool is a small closure
-that calls into `RQService` and returns its result directly. Tools contain
-no Redis/RQ calls themselves — if you're writing `import redis` inside a
-`tools/` file, that logic belongs in the service layer instead.
+topic (`system.py`, `queues.py`, `jobs.py`, `workers.py`, `health.py`).
+Each tool is a small closure that calls into `RQService` and returns its
+result directly. Tools contain no Redis/RQ calls themselves — if you're
+writing `import redis` inside a `tools/` file, that logic belongs in the
+service layer instead.
 
-**`server.py`** — `create_server()` builds a `Settings`, an `RQService`,
-an `MCPServer`, and calls each `register_*_tools`. There's also a
-module-level `server = create_server()` — this exists purely so `mcp dev`
-/ the MCP Inspector can autodiscover the server object without needing an
-explicit `path:object` suffix (it looks for a top-level `mcp`, `server`, or
-`app` variable). `run()` is the actual stdio entry point used by
-`rq-mcp` / `python -m rq_mcp`.
+**`prompts.py`** — five MCP prompts, each a module-level pure function
+returning static instruction text that names which tools to call, in
+order. Module-level (not closures inside a `register_*` function) so
+they're directly unit-testable without spinning up an `MCPServer`.
+
+**`server.py`** — `create_server()` builds a `Settings`, an `RQService`
+(threaded with `Settings`' thresholds), an `MCPServer`, and calls each
+`register_*_tools` plus `register_prompts`. There's also a module-level
+`server = create_server()` — this exists purely so `mcp dev` / the MCP
+Inspector can autodiscover the server object without needing an explicit
+`path:object` suffix (it looks for a top-level `mcp`, `server`, or `app`
+variable). `run()` is the actual stdio entry point used by `rq-mcp` /
+`python -m rq_mcp`.
 
 ## Request lifecycle
 
@@ -51,9 +86,10 @@ explicit `path:object` suffix (it looks for a top-level `mcp`, `server`, or
    `ClientSession` over stdio) spawns `rq-mcp` as a subprocess and speaks
    the MCP protocol over stdin/stdout.
 2. The client calls `list_tools`; `MCPServer` returns the tools registered
-   in `server.py` (currently `get_rq_info`, `list_queues`, `get_job`,
-   `list_jobs`, `list_workers`, `get_worker`), with schemas derived from
-   each tool function's signature and docstring.
+   in `server.py` (12 read-only tools across `tools/{system,queues,jobs,
+   workers,health}.py` — see the README's "Available tools" for the full
+   list), with schemas derived from each tool function's signature and
+   docstring.
 3. The client calls a tool by name, e.g. `list_queues`. `MCPServer`
    invokes the corresponding closure in `tools/system.py`.
 4. The tool function calls `service.list_queues()`. `RQService` talks to
@@ -73,38 +109,55 @@ synchronous round-trip to Redis.
   or reuse without an MCP server at all, which is exactly what
   `tests/test_rq_service.py` does (see below).
 - **One `register_*_tools` function per topic** keeps `server.py` from
-  becoming a dumping ground as more tools are added — `tools/jobs.py` and
-  `tools/workers.py` followed the original `tools/system.py`; see
-  Extension points for what's likely to follow the same pattern.
+  becoming a dumping ground as more tools are added — `tools/queues.py`,
+  `tools/jobs.py`, `tools/workers.py`, and `tools/health.py` all followed
+  the original `tools/system.py`.
+- **Shared helpers over per-tool logic** — pagination, redaction,
+  truncation, and structured errors live once in `services/helpers.py`
+  rather than being reimplemented (or, worse, inconsistently
+  reimplemented) in every `RQService` method that needs them.
 
 ## Testing
 
-`tests/test_rq_service.py` mocks `redis.from_url` and the `rq.Queue` /
-`rq.Worker` classes, so the suite (`uv run pytest`) needs no running Redis
-and no MCP client — it exercises `RQService` directly as plain Python.
-There are currently no tests at the `tools/` or MCP-protocol layer; the
-`examples/` scripts + MCP Inspector (see README "Quickstart") are the way
-to exercise the full stack by hand.
+- `tests/test_rq_service.py`, `tests/test_config.py`,
+  `tests/test_helpers.py`, `tests/test_audit.py`, `tests/test_prompts.py`
+  — mock `redis.from_url` and the `rq.Queue`/`rq.Worker`/`rq.Job` classes,
+  so the suite needs no running Redis and no MCP client; fast, and cover
+  most branches directly.
+- `tests/test_integration.py` — runs real `RQService` methods against a
+  real `redis`/`rq` API surface backed by an in-memory `fakeredis`
+  instance, using RQ's non-forking `SimpleWorker` so job execution stays
+  visible to the test process. Covers scenarios that are awkward to fully
+  exercise with mocks (an orphaned started-job registry entry, mixed
+  exception-type grouping, pagination boundaries).
 
-## Extension points (not yet implemented)
+There are no tests at the MCP-protocol layer itself (i.e. spawning
+`rq-mcp` as a subprocess and speaking the wire protocol); the
+`examples/`/`scripts/` seed data + MCP Inspector (see README "Quickstart")
+are the way to exercise the full stack by hand — every tool in this
+project has been manually verified against a real Redis instance this
+way at least once during development.
 
-Per the roadmap comment in `rq_service.py`, the next layers of
-functionality are expected to be, in the same tools → service pattern:
+## Roadmap
 
-- **Failed job handling** — retry/requeue failed jobs (listing is now
-  covered by `list_jobs(status="failed")`).
-- **Queue diagnostics** — empty, drain, purge a queue.
-
-Adding one of these means: add a method to `RQService`, add a thin tool
-function that calls it (in `tools/system.py` or a new `tools/*.py` module
-if the topic warrants its own file), and register it in `server.py`.
+Tracked as tickets, not a loose bullet list here — see
+[`tickets/INDEX.md`](tickets/INDEX.md) for the full Phase 1/2/3 board,
+what's done, and what depends on what. Phase 2 (`write` mode: enqueue,
+requeue, cancel) and Phase 3 (`admin` mode: delete, purge, worker
+shutdown/suspend) both build on the same tools → service pattern used
+throughout Phase 1: add a method to `RQService`, add a thin tool function
+that calls it, register it in `server.py`. Every Phase 2/3 tool is
+expected to call `services/audit.py`'s `log_action()`.
 
 ## Local dev / example data
 
 - `docker-compose.yml` — a local Redis 7 instance for development, not
   used in production or in tests.
-- `examples/` — standalone scripts (`tasks.py`, `seed_queues.py`,
-  `worker.py`) to put demo jobs on queues and optionally process them, so
-  there's something to inspect with the tools. Not part of the installable
-  package. See the README's "Quickstart" section for the step-by-step
-  walkthrough.
+- `examples/` — minimal scripts (`tasks.py`, `seed_queues.py`,
+  `worker.py`) for a quick two-queue smoke test. Not part of the
+  installable package.
+- `scripts/seed_demo_data.py` (+ `seed_tasks.py`) — a richer seed covering
+  every job status, two exception types, and a hand-crafted stale worker
+  entry, so every tool (including `health_check`'s findings) has
+  something real to show. Not part of the installable package. See the
+  README's "Quickstart" section for the step-by-step walkthrough.
