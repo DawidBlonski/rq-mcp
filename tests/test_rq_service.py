@@ -905,3 +905,207 @@ def test_redis_info_ignores_unknown_sections() -> None:
     result = service.redis_info(["bogus"])
 
     assert result["ignored_sections"] == ["bogus"]
+
+
+def _fake_health_queue(
+    name: str = "default",
+    *,
+    queued: int = 0,
+    failed: int = 0,
+    started_job_ids: list[str] | None = None,
+) -> MagicMock:
+    queue = MagicMock()
+    queue.name = name
+    queue.count = queued
+    queue.get_job_ids.return_value = []
+    for status in ("started", "finished", "failed", "deferred", "scheduled", "canceled"):
+        getattr(queue, f"{status}_job_registry").count = 0
+    queue.failed_job_registry.count = failed
+    ids = started_job_ids or []
+    queue.started_job_registry.count = len(ids)
+    queue.started_job_registry.get_job_ids.return_value = ids
+    return queue
+
+
+def _healthy_redis_info() -> Any:
+    return _fake_redis_info(
+        {
+            "memory": {"maxmemory_policy": "noeviction"},
+            "stats": {"evicted_keys": 0},
+        }
+    )
+
+
+def test_health_check_ok_when_clean() -> None:
+    service = make_service()
+    service._redis.info.side_effect = _healthy_redis_info()
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue.all", return_value=[]),
+        patch("rq_mcp.services.rq_service.Worker.all", return_value=[]),
+    ):
+        result = service.health_check()
+
+    assert result == {"ok": True, "findings": []}
+
+
+def test_health_check_detects_queue_no_workers() -> None:
+    service = make_service()
+    service._redis.info.side_effect = _healthy_redis_info()
+    queue = _fake_health_queue("default", queued=1)
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue.all", return_value=[queue]),
+        patch("rq_mcp.services.rq_service.Worker.all", return_value=[]),
+        patch("rq_mcp.services.rq_service.Worker.count", return_value=0),
+    ):
+        result = service.health_check()
+
+    codes = [f["code"] for f in result["findings"]]
+    assert "QUEUE_NO_WORKERS" in codes
+    assert result["ok"] is False
+
+
+def test_health_check_no_queue_no_workers_finding_when_workers_present() -> None:
+    service = make_service()
+    service._redis.info.side_effect = _healthy_redis_info()
+    queue = _fake_health_queue("default", queued=1)
+    workers = [_fake_worker("w1")]
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue.all", return_value=[queue]),
+        patch("rq_mcp.services.rq_service.Worker.all", return_value=workers),
+        patch("rq_mcp.services.rq_service.Worker.count", return_value=1),
+    ):
+        result = service.health_check()
+
+    codes = [f["code"] for f in result["findings"]]
+    assert "QUEUE_NO_WORKERS" not in codes
+
+
+def test_health_check_detects_worker_stale_heartbeat() -> None:
+    service = make_service()
+    service._redis.info.side_effect = _healthy_redis_info()
+    stale_worker = _fake_worker("w1", last_heartbeat=datetime.now(UTC) - timedelta(seconds=1000))
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue.all", return_value=[]),
+        patch("rq_mcp.services.rq_service.Worker.all", return_value=[stale_worker]),
+    ):
+        result = service.health_check()
+
+    codes = [f["code"] for f in result["findings"]]
+    assert "WORKER_STALE_HEARTBEAT" in codes
+
+
+def test_health_check_detects_orphaned_started_job() -> None:
+    service = make_service()
+    service._redis.info.side_effect = _healthy_redis_info()
+    queue = _fake_health_queue("default", started_job_ids=["a"])
+
+    orphan_job = MagicMock()
+    orphan_job.id = "a"
+    orphan_job.worker_name = "ghost-worker"
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue.all", return_value=[queue]),
+        patch("rq_mcp.services.rq_service.Worker.all", return_value=[]),
+        patch("rq_mcp.services.rq_service.Worker.count", return_value=0),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=[orphan_job]),
+    ):
+        result = service.health_check()
+
+    finding = next(f for f in result["findings"] if f["code"] == "ORPHANED_STARTED_JOB")
+    assert finding["details"]["job_id"] == "a"
+    assert finding["details"]["worker_name"] == "ghost-worker"
+
+
+def test_health_check_no_orphan_when_worker_still_registered() -> None:
+    service = make_service()
+    service._redis.info.side_effect = _healthy_redis_info()
+    queue = _fake_health_queue("default", started_job_ids=["a"])
+
+    live_job = MagicMock()
+    live_job.id = "a"
+    live_job.worker_name = "w1"
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue.all", return_value=[queue]),
+        patch("rq_mcp.services.rq_service.Worker.all", return_value=[_fake_worker("w1")]),
+        patch("rq_mcp.services.rq_service.Worker.count", return_value=1),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=[live_job]),
+    ):
+        result = service.health_check()
+
+    codes = [f["code"] for f in result["findings"]]
+    assert "ORPHANED_STARTED_JOB" not in codes
+
+
+def test_health_check_detects_oldest_job_too_old() -> None:
+    service = make_service()
+    service._redis.info.side_effect = _healthy_redis_info()
+    queue = _fake_health_queue("default", queued=1)
+    queue.get_job_ids.return_value = ["job-1"]
+
+    old_job = MagicMock()
+    old_job.id = "job-1"
+    old_job.enqueued_at = datetime.now(UTC) - timedelta(seconds=1000)
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue.all", return_value=[queue]),
+        patch("rq_mcp.services.rq_service.Worker.all", return_value=[_fake_worker("w1")]),
+        patch("rq_mcp.services.rq_service.Worker.count", return_value=1),
+        patch("rq_mcp.services.rq_service.Job.fetch", return_value=old_job),
+    ):
+        result = service.health_check()
+
+    finding = next(f for f in result["findings"] if f["code"] == "OLDEST_JOB_TOO_OLD")
+    assert finding["details"]["job_id"] == "job-1"
+
+
+def test_health_check_detects_high_failure_count() -> None:
+    service = make_service()
+    service._redis.info.side_effect = _healthy_redis_info()
+    queue = _fake_health_queue("default", failed=100)
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue.all", return_value=[queue]),
+        patch("rq_mcp.services.rq_service.Worker.all", return_value=[_fake_worker("w1")]),
+        patch("rq_mcp.services.rq_service.Worker.count", return_value=1),
+    ):
+        result = service.health_check()
+
+    finding = next(f for f in result["findings"] if f["code"] == "HIGH_FAILURE_COUNT")
+    assert finding["details"]["failed_count"] == 100
+
+
+def test_health_check_detects_redis_eviction_risk_from_policy() -> None:
+    service = make_service()
+    service._redis.info.side_effect = _fake_redis_info(
+        {"memory": {"maxmemory_policy": "allkeys-lru"}, "stats": {"evicted_keys": 0}}
+    )
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue.all", return_value=[]),
+        patch("rq_mcp.services.rq_service.Worker.all", return_value=[]),
+    ):
+        result = service.health_check()
+
+    finding = next(f for f in result["findings"] if f["code"] == "REDIS_EVICTION_RISK")
+    assert finding["details"]["maxmemory_policy"] == "allkeys-lru"
+
+
+def test_health_check_detects_redis_eviction_risk_from_evicted_keys() -> None:
+    service = make_service()
+    service._redis.info.side_effect = _fake_redis_info(
+        {"memory": {"maxmemory_policy": "noeviction"}, "stats": {"evicted_keys": 3}}
+    )
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue.all", return_value=[]),
+        patch("rq_mcp.services.rq_service.Worker.all", return_value=[]),
+    ):
+        result = service.health_check()
+
+    finding = next(f for f in result["findings"] if f["code"] == "REDIS_EVICTION_RISK")
+    assert finding["details"]["evicted_keys"] == 3

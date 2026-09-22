@@ -18,6 +18,11 @@ from rq.exceptions import DeserializationError, NoSuchJobError
 from rq.job import Job, JobStatus
 from rq.results import Result
 
+from rq_mcp.config import (
+    DEFAULT_HIGH_FAILURE_THRESHOLD,
+    DEFAULT_OLDEST_JOB_THRESHOLD_S,
+    DEFAULT_WORKER_TTL_S,
+)
 from rq_mcp.services.helpers import (
     MAX_FIELD_BYTES,
     cap_list_response,
@@ -44,6 +49,11 @@ _QUEUE_REGISTRY_STATUSES = tuple(s for s in _LISTABLE_STATUSES if s is not JobSt
 # Bound on how many failed jobs summarize_failures will scan, independent
 # of the list-tool MAX_LIMIT (its output is aggregated, not paginated).
 _MAX_FAILURE_SCAN = 1000
+
+# Bound on how many started-registry entries health_check will scan per
+# queue when looking for orphaned jobs; same rationale as
+# _MAX_FAILURE_SCAN -- the count is checked first, the read is bounded.
+_MAX_ORPHAN_SCAN = 500
 
 DEFAULT_REDIS_INFO_SECTIONS = ("memory", "clients", "stats", "keyspace")
 
@@ -82,9 +92,18 @@ def _parse_exception_type(exc_string: str | None) -> str:
 class RQService:
     """Thin wrapper around the Redis and RQ Python APIs."""
 
-    def __init__(self, redis_url: str) -> None:
+    def __init__(
+        self,
+        redis_url: str,
+        worker_ttl_s: int = DEFAULT_WORKER_TTL_S,
+        oldest_job_threshold_s: int = DEFAULT_OLDEST_JOB_THRESHOLD_S,
+        high_failure_threshold: int = DEFAULT_HIGH_FAILURE_THRESHOLD,
+    ) -> None:
         self._redis_url = redis_url
         self._redis: Redis = redis.from_url(redis_url)
+        self._worker_ttl_s = worker_ttl_s
+        self._oldest_job_threshold_s = oldest_job_threshold_s
+        self._high_failure_threshold = high_failure_threshold
 
     def get_info(self) -> dict[str, Any]:
         """Return basic information about the Redis/RQ environment."""
@@ -486,6 +505,150 @@ class RQService:
             "failed_job_count": worker.failed_job_count,
             "total_working_time": worker.total_working_time,
         }
+
+    def health_check(self) -> dict[str, Any]:
+        """Run read-only diagnostics across queues and workers.
+
+        Returns {"ok": bool, "findings": [...]}; findings is empty and ok
+        is True when nothing is wrong. Each finding has severity, a
+        stable code, a human-readable message, and structured details.
+        """
+        findings: list[dict[str, Any]] = []
+        queues = self._get_queues()
+        workers = Worker.all(connection=self._redis)
+        worker_names = {worker.name for worker in workers}
+
+        for worker in workers:
+            age_s = _heartbeat_age_s(worker.last_heartbeat)
+            if age_s is not None and age_s > self._worker_ttl_s:
+                findings.append(
+                    {
+                        "severity": "critical",
+                        "code": "WORKER_STALE_HEARTBEAT",
+                        "message": (
+                            f"Worker {worker.name!r} heartbeat is {age_s:.0f}s old "
+                            f"(TTL {self._worker_ttl_s}s)."
+                        ),
+                        "details": {
+                            "worker": worker.name,
+                            "age_s": age_s,
+                            "worker_ttl_s": self._worker_ttl_s,
+                        },
+                    }
+                )
+
+        for queue in queues:
+            counts = self._queue_status_counts(queue)
+            worker_count = Worker.count(connection=self._redis, queue=queue)
+
+            if counts[JobStatus.QUEUED.value] > 0 and worker_count == 0:
+                findings.append(
+                    {
+                        "severity": "warning",
+                        "code": "QUEUE_NO_WORKERS",
+                        "message": (
+                            f"Queue {queue.name!r} has {counts['queued']} queued job(s) "
+                            "but no workers listening."
+                        ),
+                        "details": {"queue": queue.name, "queued": counts["queued"]},
+                    }
+                )
+
+            failed_count = counts[JobStatus.FAILED.value]
+            if failed_count > self._high_failure_threshold:
+                findings.append(
+                    {
+                        "severity": "warning",
+                        "code": "HIGH_FAILURE_COUNT",
+                        "message": (
+                            f"Queue {queue.name!r} has {failed_count} failed job(s) "
+                            f"(threshold {self._high_failure_threshold})."
+                        ),
+                        "details": {
+                            "queue": queue.name,
+                            "failed_count": failed_count,
+                            "threshold": self._high_failure_threshold,
+                        },
+                    }
+                )
+
+            # Bounded read: LRANGE(key, 0, 0), never an unbounded 0..-1 range.
+            oldest_job_ids = queue.get_job_ids(0, 1)
+            if oldest_job_ids:
+                oldest_job = Job.fetch(oldest_job_ids[0], connection=self._redis)
+                if oldest_job.enqueued_at is not None:
+                    age_s = (datetime.now(UTC) - oldest_job.enqueued_at).total_seconds()
+                    if age_s > self._oldest_job_threshold_s:
+                        findings.append(
+                            {
+                                "severity": "warning",
+                                "code": "OLDEST_JOB_TOO_OLD",
+                                "message": (
+                                    f"Queue {queue.name!r} oldest queued job is "
+                                    f"{age_s:.0f}s old (threshold "
+                                    f"{self._oldest_job_threshold_s}s)."
+                                ),
+                                "details": {
+                                    "queue": queue.name,
+                                    "job_id": oldest_job.id,
+                                    "age_s": age_s,
+                                    "threshold_s": self._oldest_job_threshold_s,
+                                },
+                            }
+                        )
+
+            started_registry = queue.started_job_registry
+            started_count = started_registry.count
+            if started_count > 0:
+                scan_limit = min(started_count, _MAX_ORPHAN_SCAN)
+                started_ids = started_registry.get_job_ids(0, scan_limit - 1)
+                started_jobs = Job.fetch_many(started_ids, connection=self._redis)
+                for job in started_jobs:
+                    if job is None or not job.worker_name:
+                        continue
+                    if job.worker_name not in worker_names:
+                        findings.append(
+                            {
+                                "severity": "critical",
+                                "code": "ORPHANED_STARTED_JOB",
+                                "message": (
+                                    f"Job {job.id!r} in queue {queue.name!r} is marked "
+                                    f"started by worker {job.worker_name!r}, which no "
+                                    "longer exists."
+                                ),
+                                "details": {
+                                    "queue": queue.name,
+                                    "job_id": job.id,
+                                    "worker_name": job.worker_name,
+                                },
+                            }
+                        )
+
+        try:
+            memory_data = self._redis.info("memory")
+            stats_data = self._redis.info("stats")
+        except redis.exceptions.RedisError:
+            memory_data, stats_data = None, None
+
+        if memory_data is not None and stats_data is not None:
+            policy = memory_data.get("maxmemory_policy")
+            evicted_keys = stats_data.get("evicted_keys") or 0
+            if policy != "noeviction" or evicted_keys > 0:
+                findings.append(
+                    {
+                        "severity": "warning",
+                        "code": "REDIS_EVICTION_RISK",
+                        "message": (
+                            f"Redis maxmemory_policy is {policy!r} (evicted_keys={evicted_keys})."
+                        ),
+                        "details": {
+                            "maxmemory_policy": policy,
+                            "evicted_keys": evicted_keys,
+                        },
+                    }
+                )
+
+        return {"ok": len(findings) == 0, "findings": findings}
 
     # Future extension points (not yet implemented):
     # - failed job handling (retry/requeue failed jobs)
