@@ -25,4 +25,16 @@ def register_system_tools(server: MCPServer, service: RQService) -> None:
         """
         return service.get_info()
 
+    def redis_info(sections: list[str] | None = None) -> dict[str, Any]:
+        """Return selected Redis INFO fields.
+
+        Defaults to memory, clients, stats, and keyspace sections:
+        used_memory, maxmemory, maxmemory_policy, evicted_keys,
+        connected_clients, and per-database key counts. Unrecognized
+        section names are ignored and listed in `ignored_sections`
+        rather than raising an error.
+        """
+        return service.redis_info(sections)
+
     server.add_tool(get_rq_info, annotations=READONLY_ANNOTATIONS)
+    server.add_tool(redis_info, annotations=READONLY_ANNOTATIONS)

@@ -767,3 +767,141 @@ def test_get_worker_uses_correct_redis_key_prefix() -> None:
         service.get_worker("myworker")
 
     find_by_key.assert_called_once_with("rq:worker:myworker", connection=service._redis)
+
+
+def test_list_scheduled_jobs_returns_id_function_and_scheduled_time() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = ["a", "b"]
+    fake_registry.count = 2
+    scheduled_times = {
+        "a": datetime(2026, 2, 1, 9, 0, 0, tzinfo=UTC),
+        "b": datetime(2026, 2, 1, 10, 0, 0, tzinfo=UTC),
+    }
+    fake_registry.get_scheduled_time.side_effect = lambda job_id: scheduled_times[job_id]
+
+    fake_queue = MagicMock()
+    fake_queue.scheduled_job_registry = fake_registry
+
+    jobs = [_fake_job_summary("a"), _fake_job_summary("b")]
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=jobs),
+    ):
+        result = service.list_scheduled_jobs("default")
+
+    assert result["total"] == 2
+    assert result["jobs"] == [
+        {"id": "a", "func_name": "tasks.add", "scheduled_time": "2026-02-01T09:00:00+00:00"},
+        {"id": "b", "func_name": "tasks.add", "scheduled_time": "2026-02-01T10:00:00+00:00"},
+    ]
+
+
+def test_list_scheduled_jobs_respects_offset_and_limit() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = []
+    fake_registry.count = 0
+    fake_queue = MagicMock()
+    fake_queue.scheduled_job_registry = fake_registry
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=[]),
+    ):
+        result = service.list_scheduled_jobs("default", offset=5, limit=10)
+
+    fake_registry.get_job_ids.assert_called_once_with(5, 14)
+    assert result["offset"] == 5
+    assert result["limit"] == 10
+
+
+def test_list_scheduled_jobs_empty_when_none_scheduled() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = []
+    fake_registry.count = 0
+    fake_queue = MagicMock()
+    fake_queue.scheduled_job_registry = fake_registry
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=[]),
+    ):
+        result = service.list_scheduled_jobs("default")
+
+    assert result["jobs"] == []
+    assert result["total"] == 0
+
+
+def test_list_scheduled_jobs_skips_job_that_vanishes_before_scheduled_time_lookup() -> None:
+    service = make_service()
+
+    fake_registry = MagicMock()
+    fake_registry.get_job_ids.return_value = ["a"]
+    fake_registry.count = 1
+    fake_registry.get_scheduled_time.side_effect = NoSuchJobError("gone")
+    fake_queue = MagicMock()
+    fake_queue.scheduled_job_registry = fake_registry
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=[_fake_job_summary("a")]),
+    ):
+        result = service.list_scheduled_jobs("default")
+
+    assert result["jobs"] == []
+
+
+def _fake_redis_info(sections: dict[str, dict[str, Any]]) -> Any:
+    def info(section: str | None = None) -> dict[str, Any]:
+        return sections.get(section, {})
+
+    return info
+
+
+def test_redis_info_returns_default_sections() -> None:
+    service = make_service()
+    service._redis.info.side_effect = _fake_redis_info(
+        {
+            "memory": {"used_memory": 100, "maxmemory": 0, "maxmemory_policy": "noeviction"},
+            "clients": {"connected_clients": 3},
+            "stats": {"evicted_keys": 0},
+            "keyspace": {"db0": {"keys": 5, "expires": 0}},
+        }
+    )
+
+    result = service.redis_info()
+
+    assert result == {
+        "used_memory": 100,
+        "maxmemory": 0,
+        "maxmemory_policy": "noeviction",
+        "connected_clients": 3,
+        "evicted_keys": 0,
+        "keyspace": {"db0": 5},
+    }
+
+
+def test_redis_info_respects_custom_sections() -> None:
+    service = make_service()
+    service._redis.info.side_effect = _fake_redis_info(
+        {"clients": {"connected_clients": 7}},
+    )
+
+    result = service.redis_info(["clients"])
+
+    assert result == {"connected_clients": 7}
+
+
+def test_redis_info_ignores_unknown_sections() -> None:
+    service = make_service()
+    service._redis.info.side_effect = _fake_redis_info({})
+
+    result = service.redis_info(["bogus"])
+
+    assert result["ignored_sections"] == ["bogus"]

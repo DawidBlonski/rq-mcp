@@ -60,7 +60,16 @@ def register_job_tools(server: MCPServer, service: RQService) -> None:
         """
         return service.summarize_failures(queue_name, limit)
 
+    def list_scheduled_jobs(queue_name: str, offset: int = 0, limit: int = 20) -> dict[str, Any]:
+        """List scheduled jobs in a queue: id, function name, and scheduled time.
+
+        Returns up to `limit` (max 100) entries starting at `offset`,
+        plus the total number of scheduled jobs in the queue.
+        """
+        return service.list_scheduled_jobs(queue_name, offset, limit)
+
     server.add_tool(get_job, annotations=READONLY_ANNOTATIONS)
     server.add_tool(get_job_result, annotations=READONLY_ANNOTATIONS)
     server.add_tool(list_jobs, annotations=READONLY_ANNOTATIONS)
     server.add_tool(summarize_failures, annotations=READONLY_ANNOTATIONS)
+    server.add_tool(list_scheduled_jobs, annotations=READONLY_ANNOTATIONS)

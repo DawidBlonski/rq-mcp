@@ -45,6 +45,8 @@ _QUEUE_REGISTRY_STATUSES = tuple(s for s in _LISTABLE_STATUSES if s is not JobSt
 # of the list-tool MAX_LIMIT (its output is aggregated, not paginated).
 _MAX_FAILURE_SCAN = 1000
 
+DEFAULT_REDIS_INFO_SECTIONS = ("memory", "clients", "stats", "keyspace")
+
 
 def _isoformat(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
@@ -365,6 +367,77 @@ class RQService:
             for group in groups.values()
         ]
         return {"queue": queue_name, "scanned": len(job_ids), "failures": failures}
+
+    def list_scheduled_jobs(
+        self, queue_name: str, offset: int = 0, limit: int = 20
+    ) -> dict[str, Any]:
+        """Return scheduled jobs for a queue: id, function, and scheduled time."""
+        offset, limit = clamp_pagination(offset, limit)
+        queue = Queue(queue_name, connection=self._redis)
+        registry = queue.scheduled_job_registry
+        # BaseRegistry.get_job_ids(start, end) -- end is inclusive.
+        job_ids = registry.get_job_ids(offset, offset + limit - 1)
+        total = registry.count
+
+        jobs = Job.fetch_many(job_ids, connection=self._redis)
+        scheduled = []
+        for job_id, job in zip(job_ids, jobs, strict=True):
+            if job is None:
+                continue
+            try:
+                scheduled_time = registry.get_scheduled_time(job_id)
+            except NoSuchJobError:
+                # Vanished between the registry read above and this call.
+                continue
+            scheduled.append(
+                {
+                    "id": job.id,
+                    "func_name": job.func_name,
+                    "scheduled_time": _isoformat(scheduled_time),
+                }
+            )
+
+        payload = {
+            "queue": queue_name,
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "jobs": scheduled,
+        }
+        return cap_list_response(payload, "jobs")
+
+    def redis_info(self, sections: list[str] | None = None) -> dict[str, Any]:
+        """Return selected Redis INFO fields, grouped by the requested sections.
+
+        Unrecognized section names are silently ignored and reported back
+        in `ignored_sections`, not treated as an error.
+        """
+        requested = sections if sections is not None else list(DEFAULT_REDIS_INFO_SECTIONS)
+        result: dict[str, Any] = {}
+        ignored: list[str] = []
+
+        for section in requested:
+            try:
+                data = self._redis.info(section)
+            except redis.exceptions.RedisError:
+                data = {}
+
+            if section == "memory":
+                result["used_memory"] = data.get("used_memory")
+                result["maxmemory"] = data.get("maxmemory")
+                result["maxmemory_policy"] = data.get("maxmemory_policy")
+            elif section == "clients":
+                result["connected_clients"] = data.get("connected_clients")
+            elif section == "stats":
+                result["evicted_keys"] = data.get("evicted_keys")
+            elif section == "keyspace":
+                result["keyspace"] = {db: db_info.get("keys") for db, db_info in data.items()}
+            else:
+                ignored.append(section)
+
+        if ignored:
+            result["ignored_sections"] = ignored
+        return result
 
     def list_workers(self, queue_name: str | None = None) -> list[dict[str, Any]]:
         """Return summaries for every currently registered worker.
