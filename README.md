@@ -6,10 +6,9 @@ debug RQ queues, jobs, and workers.
 
 ## Status
 
-Phase 1 (read-only ops/debugging tools) is complete. Write
-operations (enqueueing, requeueing, cancelling) and admin operations
-(deleting, purging, suspending workers) are planned for Phase 2/3 and not
-yet implemented; see the "Modes" section below.
+Phase 1 (read-only), Phase 2 (write: enqueue/requeue/cancel), and Phase 3
+(admin: delete/purge/worker shutdown) are all complete — see the "Modes"
+section below and "Available tools" for the full surface.
 
 ## Requirements
 
@@ -36,6 +35,7 @@ All configuration is via environment variables.
 | `RQ_MCP_WORKER_TTL_S` | `420` | `health_check`'s `WORKER_STALE_HEARTBEAT` threshold (matches RQ's own default worker TTL) |
 | `RQ_MCP_OLDEST_JOB_THRESHOLD_S` | `300` | `health_check`'s `OLDEST_JOB_TOO_OLD` threshold |
 | `RQ_MCP_HIGH_FAILURE_THRESHOLD` | `50` | `health_check`'s `HIGH_FAILURE_COUNT` threshold |
+| `RQ_MCP_TASK_WHITELIST` | unset | Path to a TOML file listing functions `enqueue_task` may enqueue (`write` mode) — see [`examples/task_whitelist.toml`](examples/task_whitelist.toml). Unset/missing/unparseable all mean "nothing is enqueueable" (fails closed). |
 
 ```bash
 export REDIS_URL="redis://localhost:6379/0"
@@ -43,14 +43,24 @@ export REDIS_URL="redis://localhost:6379/0"
 
 ### Modes
 
-`RQ_MCP_MODE` gates which tools get registered: `readonly` (default) exposes
-only inspection tools; `write` (Phase 2, not yet implemented) will add
-enqueue/requeue/cancel tools; `admin` (Phase 3, not yet implemented) will add
-delete/purge/worker-shutdown tools. Modes are cumulative — `admin` gets
-`write` and `readonly` tools too. Since every tool implemented so far is
-`readonly`, `RQ_MCP_MODE` doesn't yet change what's registered; the
-mechanism (`rq_mcp.config.Mode` / `mode_allows()`) exists now so Phase 2/3
-tools can plug into it without changes elsewhere.
+`RQ_MCP_MODE` gates which tools get registered: `readonly` (default)
+exposes only inspection tools (12); `write` adds enqueue/requeue/cancel
+tools (6 more, 18 total); `admin` adds delete/purge/worker-shutdown tools
+(6 more, 24 total). Modes are cumulative — `admin` gets `write` and
+`readonly` tools too.
+
+**`admin` mode grants genuinely destructive capabilities** — permanently
+deleting jobs, wiping entire status registries, emptying queues, shutting
+down or globally suspending workers. Don't set `RQ_MCP_MODE=admin` against
+a Redis instance you don't want an AI agent able to disrupt.
+
+> [!WARNING]
+> `suspend_workers` is **global**, not scoped to a queue or a single
+> worker: it stops *every* RQ worker sharing that Redis connection from
+> picking up new jobs, regardless of which queue(s) they listen to. This
+> is RQ's own suspend mechanism (`rq.suspension`), not something rq-mcp
+> narrows down. `resume_workers` undoes it (also globally); an optional
+> `ttl` on `suspend_workers` can auto-expire the suspension.
 
 ## Quickstart: trying it out locally
 
@@ -77,10 +87,10 @@ fake stale worker entry so `health_check` reports a finding out of the box.
 For a lighter touch — just a couple of queued jobs — use
 `examples/seed_queues.py` instead.
 
-In the Inspector UI, connect and use "List Tools" to see all 12 tools (see
-"Available tools" below), and "List Prompts" for the 5 guided workflows.
-`mcp dev` requires the `cli` extra, which is already included as a dev
-dependency.
+In the Inspector UI, connect and use "List Tools" to see the tools for
+your current `RQ_MCP_MODE` (see "Available tools" below), and "List
+Prompts" for the 5 guided workflows. `mcp dev` requires the `cli` extra,
+which is already included as a dev dependency.
 
 `list_jobs`/`summarize_failures`/`list_scheduled_jobs` are how you discover
 job IDs to pass to `get_job`/`get_job_result` — none of the seed scripts
@@ -118,7 +128,9 @@ uv run python -m rq_mcp
 
 ## Available tools
 
-All 12 tools are read-only (`readOnlyHint: true`).
+### Read-only (`readonly` mode and above)
+
+All 12 of these are read-only (`readOnlyHint: true`).
 
 **System**
 - `get_rq_info` — Redis connection status, Redis/RQ versions, discovered
@@ -159,6 +171,38 @@ All 12 tools are read-only (`readOnlyHint: true`).
   returns `{"ok": bool, "findings": [...]}`. Finding codes:
   `QUEUE_NO_WORKERS`, `WORKER_STALE_HEARTBEAT`, `ORPHANED_STARTED_JOB`,
   `OLDEST_JOB_TOO_OLD`, `REDIS_EVICTION_RISK`, `HIGH_FAILURE_COUNT`.
+
+### Write (`write` mode and above)
+
+Mutate job state, but nothing here deletes data or touches workers.
+
+- `list_task_functions` — the enqueue whitelist loaded from
+  `RQ_MCP_TASK_WHITELIST` (name, description, args per entry).
+- `enqueue_task` — enqueue a whitelisted function by dotted name
+  (`func_name` must be in `list_task_functions`'s output — nothing else
+  can be enqueued), immediately or scheduled via `at`/`in_seconds`.
+- `requeue_job` — requeue a single failed job.
+- `requeue_failed` — bulk-requeue a queue's failed jobs, optionally
+  filtered by function name/exception type; `dry_run=True` by default.
+- `cancel_job` — cancel a queued/scheduled/deferred job.
+- `stop_running_job` — send a stop signal to a currently-executing job.
+
+### Admin (`admin` mode only)
+
+**Destructive.** `delete_job`/`clear_registry`/`empty_queue`/
+`shutdown_worker`/`suspend_workers` all require `confirm=True` to
+actually act (or `dry_run=True` to preview the affected count first,
+which needs no confirmation). `resume_workers` needs neither.
+
+- `delete_job` — permanently delete a single job.
+- `clear_registry` — permanently delete every job in one queue's status
+  registry (started/finished/failed/deferred/scheduled/canceled).
+- `empty_queue` — permanently delete every queued job in a queue.
+- `shutdown_worker` — send a shutdown command to one named worker.
+- `suspend_workers` — **global**: stop every worker on this Redis from
+  picking up new jobs (see the warning above).
+- `resume_workers` — undo `suspend_workers` (also global); no
+  confirmation needed.
 
 ## Available prompts
 

@@ -60,11 +60,13 @@ so every tool's `readOnlyHint`/`destructiveHint`/etc. come from one place
 instead of being hand-typed per tool.
 
 **`tools/*.py`** — one `register_*_tools(server, service)` function per
-topic (`system.py`, `queues.py`, `jobs.py`, `workers.py`, `health.py`).
-Each tool is a small closure that calls into `RQService` and returns its
-result directly. Tools contain no Redis/RQ calls themselves — if you're
-writing `import redis` inside a `tools/` file, that logic belongs in the
-service layer instead.
+topic (`system.py`, `queues.py`, `jobs.py`, `workers.py`, `health.py` are
+always-readonly; `write.py` and `admin.py` additionally take `mode` and
+early-return via `mode_allows()` if the server's mode doesn't grant
+`write`/`admin`). Each tool is a small closure that calls into `RQService`
+and returns its result directly. Tools contain no Redis/RQ calls
+themselves — if you're writing `import redis` inside a `tools/` file,
+that logic belongs in the service layer instead.
 
 **`prompts.py`** — five MCP prompts, each a module-level pure function
 returning static instruction text that names which tools to call, in
@@ -85,13 +87,14 @@ variable). `run()` is the actual stdio entry point used by `rq-mcp` /
 1. An MCP client (Claude Desktop, Claude Code, the Inspector, or a raw
    `ClientSession` over stdio) spawns `rq-mcp` as a subprocess and speaks
    the MCP protocol over stdin/stdout.
-2. The client calls `list_tools`; `MCPServer` returns the tools registered
-   in `server.py` (12 read-only tools across `tools/{system,queues,jobs,
-   workers,health}.py` — see the README's "Available tools" for the full
-   list), with schemas derived from each tool function's signature and
-   docstring.
+2. The client calls `list_tools`; `MCPServer` returns whichever tools the
+   server's `RQ_MCP_MODE` registered (12 readonly always; `write.py`/
+   `admin.py` add 6 more each when the mode allows — 12/18/24 total for
+   readonly/write/admin — see the README's "Available tools" for the
+   full list), with schemas derived from each tool function's signature
+   and docstring.
 3. The client calls a tool by name, e.g. `list_queues`. `MCPServer`
-   invokes the corresponding closure in `tools/system.py`.
+   invokes the corresponding closure in `tools/queues.py`.
 4. The tool function calls `service.list_queues()`. `RQService` talks to
    Redis via `rq.Queue.all(...)` / `redis.Redis`.
 5. The result (a plain dict/list) is returned up through the tool function,
@@ -110,8 +113,8 @@ synchronous round-trip to Redis.
   `tests/test_rq_service.py` does (see below).
 - **One `register_*_tools` function per topic** keeps `server.py` from
   becoming a dumping ground as more tools are added — `tools/queues.py`,
-  `tools/jobs.py`, `tools/workers.py`, and `tools/health.py` all followed
-  the original `tools/system.py`.
+  `tools/jobs.py`, `tools/workers.py`, `tools/health.py`, `tools/write.py`,
+  and `tools/admin.py` all followed the original `tools/system.py`.
 - **Shared helpers over per-tool logic** — pagination, redaction,
   truncation, and structured errors live once in `services/helpers.py`
   rather than being reimplemented (or, worse, inconsistently
@@ -140,13 +143,15 @@ way at least once during development.
 
 ## Roadmap
 
-Tracked as a local ticket backlog (not published in this repo) rather
-than a loose bullet list here. Phase 2 (`write` mode: enqueue,
-requeue, cancel) and Phase 3 (`admin` mode: delete, purge, worker
-shutdown/suspend) both build on the same tools → service pattern used
-throughout Phase 1: add a method to `RQService`, add a thin tool function
-that calls it, register it in `server.py`. Every Phase 2/3 tool is
-expected to call `services/audit.py`'s `log_action()`.
+Phases 1 (readonly), 2 (`write`: enqueue/requeue/cancel), and 3 (`admin`:
+delete/purge/worker shutdown/suspend) are all complete — 24 tools total,
+gated by `RQ_MCP_MODE` via `mode_allows()`. Phase 2/3 tools followed the
+same tools → service pattern as Phase 1 (add a method to `RQService`, add
+a thin tool function in the relevant mode-gated `tools/*.py` module,
+register it in `server.py`), and every write/admin action calls
+`services/audit.py`'s `log_action()`, including refused/dry-run attempts.
+Further work is tracked as a local ticket backlog (not published in this
+repo) rather than a loose bullet list here.
 
 ## Local dev / example data
 

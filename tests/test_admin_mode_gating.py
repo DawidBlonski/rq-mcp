@@ -39,4 +39,11 @@ def test_admin_tools_registered_in_admin_mode() -> None:
     server = MCPServer(name="test")
     register_admin_tools(server, _make_service(), Mode.ADMIN)
 
-    assert {"delete_job", "clear_registry", "empty_queue"} <= _tool_names(server)
+    assert {
+        "delete_job",
+        "clear_registry",
+        "empty_queue",
+        "shutdown_worker",
+        "suspend_workers",
+        "resume_workers",
+    } <= _tool_names(server)

@@ -15,7 +15,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from rq_mcp.config import Mode, mode_allows
 from rq_mcp.services.rq_service import RQService
-from rq_mcp.tools._annotations import DESTRUCTIVE_ANNOTATIONS
+from rq_mcp.tools._annotations import DESTRUCTIVE_ANNOTATIONS, WRITE_ANNOTATIONS
 
 
 def register_admin_tools(server: MCPServer, service: RQService, mode: Mode) -> None:
@@ -64,6 +64,41 @@ def register_admin_tools(server: MCPServer, service: RQService, mode: Mode) -> N
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
+    def shutdown_worker(name: str, confirm: bool = False) -> dict[str, Any]:
+        """Send a shutdown command to one named worker.
+
+        Requires `confirm=True`. Rejects (as a tool error) if the worker
+        isn't currently registered.
+        """
+        try:
+            return service.shutdown_worker(name, confirm)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+    def suspend_workers(confirm: bool = False, ttl: int | None = None) -> dict[str, Any]:
+        """Suspend ALL RQ workers connected to this Redis -- GLOBAL, not per-queue or per-worker.
+
+        This is RQ's own suspend mechanism: every worker sharing this
+        Redis instance stops picking up new jobs, regardless of which
+        queue(s) they listen to. Requires `confirm=True`. `ttl` (seconds)
+        auto-expires the suspension; omit for an indefinite suspension
+        (until `resume_workers` is called).
+        """
+        try:
+            return service.suspend_workers(confirm, ttl)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+    def resume_workers() -> dict[str, Any]:
+        """Resume all RQ workers connected to this Redis (undoes `suspend_workers`).
+
+        Not destructive -- no confirmation required.
+        """
+        return service.resume_workers()
+
     server.add_tool(delete_job, annotations=DESTRUCTIVE_ANNOTATIONS)
     server.add_tool(clear_registry, annotations=DESTRUCTIVE_ANNOTATIONS)
     server.add_tool(empty_queue, annotations=DESTRUCTIVE_ANNOTATIONS)
+    server.add_tool(shutdown_worker, annotations=DESTRUCTIVE_ANNOTATIONS)
+    server.add_tool(suspend_workers, annotations=DESTRUCTIVE_ANNOTATIONS)
+    server.add_tool(resume_workers, annotations=WRITE_ANNOTATIONS)

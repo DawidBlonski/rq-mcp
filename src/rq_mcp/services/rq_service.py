@@ -14,10 +14,11 @@ import redis
 import rq
 from redis import Redis
 from rq import Queue, Worker
-from rq.command import send_stop_job_command
+from rq.command import send_shutdown_command, send_stop_job_command
 from rq.exceptions import DeserializationError, InvalidJobOperation, NoSuchJobError
 from rq.job import Job, JobStatus
 from rq.results import Result
+from rq.suspension import resume, suspend
 
 from rq_mcp.config import (
     DEFAULT_HIGH_FAILURE_THRESHOLD,
@@ -1024,5 +1025,39 @@ class RQService:
         log_action("empty_queue", None, {"queue": queue_name, "emptied": emptied})
         return {"queue": queue_name, "emptied": emptied}
 
-    # Future extension points (not yet implemented):
-    # - worker admin (shutdown_worker, suspend_workers, resume_workers) -- RQ-202
+    def shutdown_worker(self, name: str, confirm: bool = False) -> dict[str, Any]:
+        """Send a shutdown command to one named worker. Requires confirm=True."""
+        key = Worker.redis_worker_namespace_prefix + name
+        worker = Worker.find_by_key(key, connection=self._redis)
+        if worker is None:
+            raise ValueError(f"Worker {name!r} not found")
+
+        if not confirm:
+            log_action("shutdown_worker", None, {"worker": name, "rejected": "confirm not set"})
+            raise ValueError("shutdown_worker requires confirm=True.")
+
+        send_shutdown_command(self._redis, name)
+        log_action("shutdown_worker", None, {"worker": name, "shutdown_requested": True})
+        return {"name": name, "shutdown_requested": True}
+
+    def suspend_workers(self, confirm: bool = False, ttl: int | None = None) -> dict[str, Any]:
+        """Suspend ALL workers sharing this Redis connection. Global, not per-queue/worker.
+
+        Requires confirm=True. `ttl` (seconds) auto-expires the
+        suspension; omit for an indefinite suspension.
+        """
+        if not confirm:
+            log_action("suspend_workers", None, {"rejected": "confirm not set"})
+            raise ValueError(
+                "suspend_workers requires confirm=True (this is GLOBAL, affects every worker)."
+            )
+
+        suspend(self._redis, ttl=ttl)
+        log_action("suspend_workers", None, {"ttl": ttl})
+        return {"suspended": True, "ttl": ttl}
+
+    def resume_workers(self) -> dict[str, Any]:
+        """Resume all workers sharing this Redis connection. Not destructive."""
+        resume(self._redis)
+        log_action("resume_workers", None, {})
+        return {"resumed": True}

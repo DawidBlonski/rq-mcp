@@ -1625,3 +1625,67 @@ def test_empty_queue_confirmed_empties() -> None:
     fake_queue.empty.assert_called_once()
     assert result == {"queue": "default", "emptied": 5}
     assert dry_run_result["would_empty"] == result["emptied"]
+
+
+def test_shutdown_worker_rejects_unknown_worker() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.Worker.find_by_key", return_value=None):
+        with pytest.raises(ValueError, match="not found"):
+            service.shutdown_worker("ghost")
+
+
+def test_shutdown_worker_refused_without_confirm() -> None:
+    service = make_service()
+
+    with (
+        patch("rq_mcp.services.rq_service.Worker.find_by_key", return_value=MagicMock()),
+        patch("rq_mcp.services.rq_service.send_shutdown_command") as send_shutdown,
+    ):
+        with pytest.raises(ValueError, match="requires confirm=True"):
+            service.shutdown_worker("w1")
+
+    send_shutdown.assert_not_called()
+
+
+def test_shutdown_worker_confirmed_sends_command() -> None:
+    service = make_service()
+
+    with (
+        patch("rq_mcp.services.rq_service.Worker.find_by_key", return_value=MagicMock()),
+        patch("rq_mcp.services.rq_service.send_shutdown_command") as send_shutdown,
+    ):
+        result = service.shutdown_worker("w1", confirm=True)
+
+    send_shutdown.assert_called_once_with(service._redis, "w1")
+    assert result == {"name": "w1", "shutdown_requested": True}
+
+
+def test_suspend_workers_refused_without_confirm() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.suspend") as suspend_fn:
+        with pytest.raises(ValueError, match="requires confirm=True"):
+            service.suspend_workers()
+
+    suspend_fn.assert_not_called()
+
+
+def test_suspend_workers_confirmed_calls_rq_suspend() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.suspend") as suspend_fn:
+        result = service.suspend_workers(confirm=True, ttl=60)
+
+    suspend_fn.assert_called_once_with(service._redis, ttl=60)
+    assert result == {"suspended": True, "ttl": 60}
+
+
+def test_resume_workers_calls_rq_resume_no_confirm_needed() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.resume") as resume_fn:
+        result = service.resume_workers()
+
+    resume_fn.assert_called_once_with(service._redis)
+    assert result == {"resumed": True}
