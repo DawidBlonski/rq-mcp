@@ -6,8 +6,7 @@ debug RQ queues, jobs, and workers.
 
 ## Status
 
-Phase 1 (read-only ops/debugging tools) is complete — see
-[`tickets/INDEX.md`](tickets/INDEX.md) for the full ticket board. Write
+Phase 1 (read-only ops/debugging tools) is complete. Write
 operations (enqueueing, requeueing, cancelling) and admin operations
 (deleting, purging, suspending workers) are planned for Phase 2/3 and not
 yet implemented; see the "Modes" section below.
@@ -251,4 +250,4 @@ own docs:
   script directory (not a proper package). Not fully root-caused; worked
   around by using the regular forking `Worker` wherever multiple real
   jobs need to run outside of `fakeredis`-backed tests (see
-  `scripts/seed_demo_data.py`, `tickets/RQ-010-test-infra.md`).
+  `scripts/seed_demo_data.py`).

@@ -140,9 +140,8 @@ way at least once during development.
 
 ## Roadmap
 
-Tracked as tickets, not a loose bullet list here — see
-[`tickets/INDEX.md`](tickets/INDEX.md) for the full Phase 1/2/3 board,
-what's done, and what depends on what. Phase 2 (`write` mode: enqueue,
+Tracked as a local ticket backlog (not published in this repo) rather
+than a loose bullet list here. Phase 2 (`write` mode: enqueue,
 requeue, cancel) and Phase 3 (`admin` mode: delete, purge, worker
 shutdown/suspend) both build on the same tools → service pattern used
 throughout Phase 1: add a method to `RQService`, add a thin tool function

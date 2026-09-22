@@ -25,3 +25,6 @@ htmlcov/
 
 # OS
 .DS_Store
+
+# Local ticket backlog (kept locally, not published)
+tickets/
