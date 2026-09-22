@@ -1385,3 +1385,102 @@ def test_requeue_failed_empty_when_no_matches() -> None:
 
     assert result["matched"] == 0
     assert result["job_ids"] == []
+
+
+def test_cancel_job_returns_error_when_job_does_not_exist() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", side_effect=NoSuchJobError("nope")):
+        with pytest.raises(ValueError, match="not found"):
+            service.cancel_job("missing")
+
+
+@pytest.mark.parametrize("status", [JobStatus.QUEUED, JobStatus.SCHEDULED, JobStatus.DEFERRED])
+def test_cancel_job_cancels_from_cancelable_statuses(status: JobStatus) -> None:
+    service = make_service()
+
+    fake_job = MagicMock()
+    fake_job.get_status.side_effect = [status, JobStatus.CANCELED]
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job):
+        result = service.cancel_job("job-1")
+
+    fake_job.cancel.assert_called_once()
+    assert result == {"id": "job-1", "status": "canceled"}
+
+
+@pytest.mark.parametrize(
+    "status", [JobStatus.STARTED, JobStatus.FINISHED, JobStatus.FAILED, JobStatus.CANCELED]
+)
+def test_cancel_job_rejects_non_cancelable_statuses(status: JobStatus) -> None:
+    service = make_service()
+
+    fake_job = MagicMock()
+    fake_job.get_status.return_value = status
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job):
+        with pytest.raises(ValueError, match="Cannot cancel"):
+            service.cancel_job("job-1")
+
+    fake_job.cancel.assert_not_called()
+
+
+def test_stop_running_job_returns_error_when_job_does_not_exist() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", side_effect=NoSuchJobError("nope")):
+        with pytest.raises(ValueError, match="not found"):
+            service.stop_running_job("missing")
+
+
+def test_stop_running_job_sends_stop_command_for_started_job() -> None:
+    service = make_service()
+
+    fake_job = MagicMock()
+    fake_job.get_status.return_value = JobStatus.STARTED
+    fake_job.worker_name = "worker-1"
+
+    with (
+        patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job),
+        patch("rq_mcp.services.rq_service.send_stop_job_command") as send_stop,
+    ):
+        result = service.stop_running_job("job-1")
+
+    send_stop.assert_called_once_with(service._redis, "job-1")
+    assert result == {"id": "job-1", "stop_requested": True}
+
+
+@pytest.mark.parametrize(
+    "status", [JobStatus.QUEUED, JobStatus.FINISHED, JobStatus.FAILED, JobStatus.SCHEDULED]
+)
+def test_stop_running_job_rejects_non_started_statuses(status: JobStatus) -> None:
+    service = make_service()
+
+    fake_job = MagicMock()
+    fake_job.get_status.return_value = status
+
+    with (
+        patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job),
+        patch("rq_mcp.services.rq_service.send_stop_job_command") as send_stop,
+    ):
+        with pytest.raises(ValueError, match="must be 'started'"):
+            service.stop_running_job("job-1")
+
+    send_stop.assert_not_called()
+
+
+def test_stop_running_job_wraps_invalid_job_operation_from_rq() -> None:
+    service = make_service()
+
+    fake_job = MagicMock()
+    fake_job.get_status.return_value = JobStatus.STARTED
+
+    with (
+        patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job),
+        patch(
+            "rq_mcp.services.rq_service.send_stop_job_command",
+            side_effect=InvalidJobOperation("Job is not currently executing"),
+        ),
+    ):
+        with pytest.raises(ValueError, match="Cannot stop"):
+            service.stop_running_job("job-1")

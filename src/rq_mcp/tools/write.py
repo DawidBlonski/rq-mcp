@@ -17,7 +17,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from rq_mcp.config import Mode, mode_allows
 from rq_mcp.services.rq_service import RQService
-from rq_mcp.tools._annotations import READONLY_ANNOTATIONS, WRITE_ANNOTATIONS
+from rq_mcp.tools._annotations import (
+    DESTRUCTIVE_ANNOTATIONS,
+    READONLY_ANNOTATIONS,
+    WRITE_ANNOTATIONS,
+)
 
 
 def register_write_tools(server: MCPServer, service: RQService, mode: Mode) -> None:
@@ -85,7 +89,32 @@ def register_write_tools(server: MCPServer, service: RQService, mode: Mode) -> N
         """
         return service.requeue_failed(queue_name, func_name, exc_type, limit, dry_run)
 
+    def cancel_job(job_id: str) -> dict[str, Any]:
+        """Cancel a queued, scheduled, or deferred job.
+
+        Rejects (as a tool error) if the job doesn't exist or has already
+        started, finished, failed, or been canceled.
+        """
+        try:
+            return service.cancel_job(job_id)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+    def stop_running_job(job_id: str) -> dict[str, Any]:
+        """Request that a currently-executing (started) job be stopped.
+
+        Rejects (as a tool error) if the job doesn't exist or isn't
+        currently `started`. This requests a stop; it doesn't wait for
+        the worker to actually honor it.
+        """
+        try:
+            return service.stop_running_job(job_id)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
     server.add_tool(list_task_functions, annotations=READONLY_ANNOTATIONS)
     server.add_tool(enqueue_task, annotations=WRITE_ANNOTATIONS)
     server.add_tool(requeue_job, annotations=WRITE_ANNOTATIONS)
     server.add_tool(requeue_failed, annotations=WRITE_ANNOTATIONS)
+    server.add_tool(cancel_job, annotations=DESTRUCTIVE_ANNOTATIONS)
+    server.add_tool(stop_running_job, annotations=DESTRUCTIVE_ANNOTATIONS)

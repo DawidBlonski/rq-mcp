@@ -14,6 +14,7 @@ import redis
 import rq
 from redis import Redis
 from rq import Queue, Worker
+from rq.command import send_stop_job_command
 from rq.exceptions import DeserializationError, InvalidJobOperation, NoSuchJobError
 from rq.job import Job, JobStatus
 from rq.results import Result
@@ -56,6 +57,9 @@ _MAX_FAILURE_SCAN = 1000
 # queue when looking for orphaned jobs; same rationale as
 # _MAX_FAILURE_SCAN -- the count is checked first, the read is bounded.
 _MAX_ORPHAN_SCAN = 500
+
+# cancel_job only accepts jobs that haven't started executing yet.
+_CANCELABLE_STATUSES = (JobStatus.QUEUED, JobStatus.SCHEDULED, JobStatus.DEFERRED)
 
 DEFAULT_REDIS_INFO_SECTIONS = ("memory", "clients", "stats", "keyspace")
 
@@ -300,6 +304,60 @@ class RQService:
             "requeued": len(requeued_ids),
             "job_ids": requeued_ids,
         }
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        """Cancel a queued, scheduled, or deferred job.
+
+        Raises ValueError if the job doesn't exist or has already
+        started/finished/failed/been canceled.
+        """
+        try:
+            job = Job.fetch(job_id, connection=self._redis)
+        except NoSuchJobError as exc:
+            raise ValueError(f"Job {job_id!r} not found") from exc
+
+        status = job.get_status(refresh=False)
+        if status not in _CANCELABLE_STATUSES:
+            valid = ", ".join(s.value for s in _CANCELABLE_STATUSES)
+            log_action("cancel_job", job_id, {"rejected": f"status is {status.value!r}"})
+            raise ValueError(
+                f"Cannot cancel job {job_id!r}: status is {status.value!r} "
+                f"(must be one of: {valid})"
+            )
+
+        job.cancel()
+        log_action("cancel_job", job_id, {"previous_status": status.value})
+        return {"id": job_id, "status": job.get_status(refresh=True).value}
+
+    def stop_running_job(self, job_id: str) -> dict[str, Any]:
+        """Send a stop signal to a currently-executing (started) job.
+
+        Raises ValueError if the job doesn't exist or isn't currently
+        started. This requests a stop; it doesn't wait for the worker to
+        actually honor it.
+        """
+        try:
+            job = Job.fetch(job_id, connection=self._redis)
+        except NoSuchJobError as exc:
+            raise ValueError(f"Job {job_id!r} not found") from exc
+
+        status = job.get_status(refresh=False)
+        if status is not JobStatus.STARTED:
+            log_action("stop_running_job", job_id, {"rejected": f"status is {status.value!r}"})
+            raise ValueError(
+                f"Cannot stop job {job_id!r}: status is {status.value!r} (must be 'started')"
+            )
+
+        try:
+            send_stop_job_command(self._redis, job_id)
+        except InvalidJobOperation as exc:
+            log_action("stop_running_job", job_id, {"rejected": "no worker claim"})
+            raise ValueError(
+                f"Cannot stop job {job_id!r}: {exc or 'job is not currently executing'}"
+            ) from exc
+
+        log_action("stop_running_job", job_id, {"worker_name": job.worker_name})
+        return {"id": job_id, "stop_requested": True}
 
     def get_info(self) -> dict[str, Any]:
         """Return basic information about the Redis/RQ environment."""
