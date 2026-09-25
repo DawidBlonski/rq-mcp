@@ -10,6 +10,11 @@ dependencies = [
     "rq>=2.12.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/DawidBlonski/rq-mcp"
+Repository = "https://github.com/DawidBlonski/rq-mcp"
+Issues = "https://github.com/DawidBlonski/rq-mcp/issues"
+
 [project.scripts]
 rq-mcp = "rq_mcp:main"
 

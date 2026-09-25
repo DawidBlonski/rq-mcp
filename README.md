@@ -1,8 +1,11 @@
 # rq-mcp
 
+[![CI](https://github.com/DawidBlonski/rq-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/DawidBlonski/rq-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 An [MCP](https://modelcontextprotocol.io) (Model Context Protocol) server for
-[RQ](https://python-rq.org) (Redis Queue), letting AI agents inspect and
-debug RQ queues, jobs, and workers.
+[RQ](https://python-rq.org) (Redis Queue), letting AI agents inspect,
+debug, and operate RQ queues, jobs, and workers.
 
 ## Status
 
