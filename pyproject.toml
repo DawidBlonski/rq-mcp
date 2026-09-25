@@ -5,6 +5,7 @@ description = "MCP server for inspecting and operating Redis Queue (RQ)"
 readme = "README.md"
 requires-python = ">=3.14"
 license = { text = "MIT" }
+authors = [{ name = "Dawid Blonski" }]
 dependencies = [
     "mcp>=2.2.0",
     "rq>=2.12.0",
