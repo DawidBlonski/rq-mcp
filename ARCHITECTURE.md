@@ -42,11 +42,12 @@ from `rq_service.py` because these are general response-shaping rules, not
 RQ-specific logic — a future non-RQ service could reuse them unchanged.
 
 **`services/audit.py`** — `log_action(tool, job_id, details)` emits one
-structured JSON log line to a dedicated `rq_mcp.audit` logger. Not called
-by anything yet — every tool implemented so far is read-only, so there's
-nothing to audit — but it exists now so Phase 2/3 write/admin tools have
-a single, already-tested place to record what happened instead of each
-tool inventing its own logging.
+structured JSON log line to a dedicated `rq_mcp.audit` logger. Every
+write/admin method on `RQService` calls it — on success, on a rejected
+attempt (e.g. `confirm` not set), and on dry runs — so there's a single,
+consistent place recording what happened instead of each tool inventing
+its own logging. Read-only tools never call it; there's nothing to audit
+there.
 
 **`services/rq_service.py`** — `RQService` wraps the `redis`/`rq` Python
 APIs and owns all the business logic: what counts as "connected", how a

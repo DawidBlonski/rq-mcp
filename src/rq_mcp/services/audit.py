@@ -1,8 +1,10 @@
 """Audit logging for write/admin actions.
 
-Not called by any Phase 1 (read-only) tool. Built now so Phase 2/3 write
-and admin tools have a single, consistent place to record who/what/when
-without each tool reimplementing structured logging.
+Not called by any read-only tool. Every write/admin method on `RQService`
+calls `log_action()` -- on success, on a rejected attempt (e.g. missing
+`confirm`), and on dry runs -- so there's a single, consistent place that
+records who/what/when instead of each tool reimplementing structured
+logging.
 """
 
 from __future__ import annotations

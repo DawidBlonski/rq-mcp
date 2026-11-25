@@ -3,15 +3,31 @@
 [![CI](https://github.com/DawidBlonski/rq-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/DawidBlonski/rq-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-An [MCP](https://modelcontextprotocol.io) (Model Context Protocol) server for
-[RQ](https://python-rq.org) (Redis Queue), letting AI agents inspect,
-debug, and operate RQ queues, jobs, and workers.
+Let an AI agent inspect, diagnose, and (optionally) operate your
+[RQ](https://python-rq.org) (Redis Queue) queues, jobs, and workers over
+[MCP](https://modelcontextprotocol.io) — instead of you tailing logs and
+running one-off scripts by hand.
+
+What an agent can do with it, depending on the server's mode (see
+"Modes" below):
+
+- **Diagnose** — list queues/jobs/workers, inspect a specific job's
+  status and result, group failures by function + exception type, run a
+  `health_check` across queues/workers/Redis itself.
+- **Act** (`write` mode) — enqueue a pre-approved function, requeue
+  failed jobs, cancel a queued job, stop one that's running.
+- **Intervene** (`admin` mode) — delete jobs, clear a status registry,
+  empty a queue, shut down or globally suspend workers — all gated
+  behind `confirm=True`/`dry_run=True`.
+
+Read-only, no mutation capability, is the default — nothing above
+`readonly` is exposed unless you explicitly opt in via `RQ_MCP_MODE`.
 
 ## Status
 
 Phase 1 (read-only), Phase 2 (write: enqueue/requeue/cancel), and Phase 3
-(admin: delete/purge/worker shutdown) are all complete — see the "Modes"
-section below and "Available tools" for the full surface.
+(admin: delete/purge/worker shutdown) are all complete — 24 tools total.
+See "Modes" below and "Available tools" for the full surface.
 
 ## Requirements
 
@@ -129,6 +145,33 @@ uv run rq-mcp
 uv run python -m rq_mcp
 ```
 
+### Using it with Claude Desktop or Claude Code
+
+Point the client at `uv run rq-mcp` inside this project directory, with
+`REDIS_URL`/`RQ_MCP_MODE` set via the server's `env`. For Claude Desktop,
+add this to `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "rq-mcp": {
+      "command": "uv",
+      "args": ["run", "--directory", "/absolute/path/to/rq-mcp", "rq-mcp"],
+      "env": {
+        "REDIS_URL": "redis://localhost:6379/0",
+        "RQ_MCP_MODE": "readonly"
+      }
+    }
+  }
+}
+```
+
+For Claude Code, the equivalent is `claude mcp add rq-mcp -- uv run
+--directory /absolute/path/to/rq-mcp rq-mcp` (add `-e` flags, or a
+project-level `.mcp.json`, to set the same env vars). Start at
+`RQ_MCP_MODE=readonly` and only raise it once you've read "Security
+model" and "Safe deployment" below.
+
 ## Available tools
 
 ### Read-only (`readonly` mode and above)
@@ -218,6 +261,113 @@ to call, in order, and what to conclude from the results:
 - `capacity_check()`
 - `post_deploy_check()`
 
+## Real usage example
+
+**Diagnosing a stuck queue (`readonly` mode — every call below is a real
+tool, nothing hypothetical):**
+
+> **User:** Why are jobs stuck in the `payments` queue?
+>
+> **Agent:**
+> 1. `get_queue(name="payments")` → 47 queued, 0 started, oldest queued
+>    job is 34 minutes old.
+> 2. `list_workers(queue="payments")` → `[]` — no worker is currently
+>    listening to this queue.
+> 3. `health_check()` → finding `QUEUE_NO_WORKERS` for `payments`,
+>    confirming the same thing independently.
+> 4. `summarize_failures(queue_name="payments")` → no failures — jobs
+>    aren't erroring, they're just never being picked up.
+>
+> **Agent's conclusion:** The `payments` queue has 47 jobs waiting but no
+> worker process is listening to it — that's why nothing is progressing.
+> This isn't a code or data problem; a worker needs to be started against
+> the `payments` queue. This matches the `diagnose_queue` /
+> `why_is_job_stuck` prompts above almost exactly, since that's the same
+> reasoning they encode.
+
+**Requeuing and admin intervention (`write`/`admin` mode — riskier,
+shown with the guardrails intact):**
+
+> **User:** Retry the failed jobs in `payments` that failed with a
+> timeout, and clear out the ones that are just permanently broken.
+>
+> **Agent:**
+> 1. `summarize_failures(queue_name="payments")` → groups by function +
+>    exception type, e.g. 12× `charge_card` / `TimeoutError`, 3×
+>    `charge_card` / `InvalidCardError`.
+> 2. `requeue_failed(queue_name="payments", exc_type="TimeoutError",
+>    dry_run=True)` → previews the 12 timeout jobs it *would* requeue.
+> 3. `requeue_failed(queue_name="payments", exc_type="TimeoutError",
+>    dry_run=False)` → actually requeues them (`write` mode).
+> 4. For the 3 `InvalidCardError` jobs — genuinely broken, not
+>    transient — `delete_job(job_id=..., dry_run=True)` previews each
+>    delete, then `delete_job(job_id=..., confirm=True)` (`admin` mode)
+>    permanently removes it.
+>
+> This is exactly the kind of step where a human should be in the loop:
+> `dry_run`/`confirm` are there so nothing destructive happens silently,
+> but they don't replace judgment about which failures are really
+> "permanently broken" versus worth investigating first.
+
+## Security model
+
+`RQ_MCP_MODE` controls which tools are *registered at all* — a
+`readonly` server has no `delete_job` tool to call, not just a blocked
+one. It's a capability-control layer over which tools exist, not a
+general-purpose security boundary (see "Safe deployment" below for what
+it doesn't cover).
+
+| Mode | Inspection | Job mutations | Destructive operations | Worker control |
+|---|---|---|---|---|
+| `readonly` (default) | All 12 tools | None | None | Inspect only (`list_workers`, `get_worker`) |
+| `write` | Inherited | `enqueue_task` (whitelist-only, see below), `requeue_job`/`requeue_failed`, `cancel_job`, `stop_running_job` | None | Same as `readonly` — can stop a job a worker is running, but can't shut down or suspend the worker itself |
+| `admin` | Inherited | Inherited | `delete_job`, `clear_registry`, `empty_queue` — all gated behind `confirm=True` (or `dry_run=True` to preview) | `shutdown_worker` (single worker); `suspend_workers`/`resume_workers` (**global** — every worker on this Redis, not just one queue) |
+
+Two things worth calling out explicitly:
+
+- **`enqueue_task` is whitelist-only.** Even in `write`/`admin` mode, it
+  can only enqueue functions listed in the file at
+  `RQ_MCP_TASK_WHITELIST` (see [`examples/task_whitelist.toml`](examples/task_whitelist.toml)
+  for the format) — an unset, missing, or unparseable whitelist means
+  *nothing* is enqueueable. There is no way to enqueue an arbitrary
+  dotted function name.
+- **`suspend_workers` is global, not scoped.** It stops every RQ worker
+  sharing that Redis connection, regardless of which queue(s) they
+  listen to — see the warning under "Modes" above.
+
+## Safe deployment
+
+`RQ_MCP_MODE` gates which tools exist; it is **not** a substitute for
+actual access control. Keep in mind:
+
+- **The server acts with the permissions of whatever process runs it.**
+  There's no separate authorization layer beyond the mode gate — if the
+  Redis user in `REDIS_URL` can delete keys, and the mode is `admin`, an
+  agent calling `delete_job` can delete keys. rq-mcp does not add its
+  own Redis auth/ACLs.
+- **Never point `RQ_MCP_MODE=write`/`admin` at a production Redis
+  instance without deliberately choosing to.** Start at `readonly`
+  (the default) and raise the mode only when the task genuinely needs
+  it — least privilege, not "admin because it's easier."
+- **`suspend_workers` can take down unrelated production queues.** It's
+  RQ's own global suspend mechanism (`rq.suspension`), not something
+  rq-mcp scopes down — one call, made against the wrong Redis instance,
+  stops every worker on it, not just the one the agent was asked about.
+- **`confirm=True` is a safety valve against silent action, not a
+  human-in-the-loop guarantee.** An agent can set `confirm=True` itself;
+  it doesn't force a person to approve first. If you need an actual
+  human-approval step before destructive calls, that has to be enforced
+  by whatever's orchestrating the agent, not by rq-mcp.
+- **Restrict Redis's own network exposure and access control**
+  independently of this server — bind it to a private network, use
+  Redis ACLs/auth, and don't rely on `RQ_MCP_MODE` as your only line of
+  defense.
+- **Audit logging is a log line, not a tamper-proof trail.** Every
+  write/admin call (success, rejection, or dry run) goes through
+  `services/audit.py`'s `log_action()` to the `rq_mcp.audit` logger —
+  useful for after-the-fact review if you route/persist it, but it's
+  ordinary application logging, not a signed or immutable record.
+
 ## Running tests
 
 ```bash
@@ -249,6 +399,12 @@ uv run ruff format --check .
 Simple layered `src` layout, no unnecessary abstractions. See
 [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full layer breakdown, request
 lifecycle, and shared helpers (pagination, redaction, truncation).
+
+## Contributing
+
+Issues and PRs are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md)
+for environment setup, test/lint commands, and what a PR is expected to
+cover.
 
 ## Local dev / example data
 
