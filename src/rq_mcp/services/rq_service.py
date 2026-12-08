@@ -338,6 +338,72 @@ class RQService:
         log_action("cancel_job", job_id, {"previous_status": status.value})
         return {"id": job_id, "status": job.get_status(refresh=True).value}
 
+    def cancel_queued(
+        self,
+        queue_name: str,
+        func_name: str | None = None,
+        limit: int = 200,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Bulk-cancel a queue's queued jobs, optionally filtered by function name.
+
+        `dry_run=True` (the default) only reports which jobs *would* be
+        canceled -- pass `dry_run=False` to actually cancel them. `limit`
+        bounds the queue-list scan (same discipline as `requeue_failed`),
+        not the number of jobs canceled. Scheduled/deferred jobs are out
+        of scope here -- cancel those individually via `cancel_job`.
+        """
+        limit = max(1, min(limit, _MAX_FAILURE_SCAN))
+        queue = Queue(queue_name, connection=self._redis)
+        job_ids = queue.get_job_ids(0, limit)
+        jobs = Job.fetch_many(job_ids, connection=self._redis)
+
+        matched = []
+        for job in jobs:
+            if job is None:
+                continue
+            if job.get_status(refresh=False) is not JobStatus.QUEUED:
+                continue
+            if func_name is not None and job.func_name != func_name:
+                continue
+            matched.append(job)
+
+        audit_details = {
+            "queue": queue_name,
+            "func_name": func_name,
+            "dry_run": dry_run,
+            "matched": len(matched),
+        }
+
+        if dry_run:
+            log_action("cancel_queued", None, audit_details)
+            return {
+                "queue": queue_name,
+                "dry_run": True,
+                "matched": len(matched),
+                "job_ids": [job.id for job in matched],
+            }
+
+        canceled_ids = []
+        for job in matched:
+            # Re-check immediately before acting (job.cancel() itself does
+            # not validate status) to close the race window between the
+            # scan above and this call -- e.g. a worker picking the job up
+            # in between.
+            if job.get_status(refresh=True) is not JobStatus.QUEUED:
+                continue
+            job.cancel()
+            canceled_ids.append(job.id)
+
+        log_action("cancel_queued", None, {**audit_details, "canceled": len(canceled_ids)})
+        return {
+            "queue": queue_name,
+            "dry_run": False,
+            "matched": len(matched),
+            "canceled": len(canceled_ids),
+            "job_ids": canceled_ids,
+        }
+
     def stop_running_job(self, job_id: str) -> dict[str, Any]:
         """Send a stop signal to a currently-executing (started) job.
 
