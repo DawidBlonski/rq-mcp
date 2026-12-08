@@ -47,7 +47,15 @@ write/admin method on `RQService` calls it — on success, on a rejected
 attempt (e.g. `confirm` not set), and on dry runs — so there's a single,
 consistent place recording what happened instead of each tool inventing
 its own logging. Read-only tools never call it; there's nothing to audit
-there.
+there. It also (best-effort) pushes each record onto a bounded Redis
+list (`LPUSH`+`LTRIM`, capped at `RQ_MCP_AUDIT_LOG_MAX`), so the most
+recent records survive process restarts and are queryable via the
+read-only `get_audit_log` tool. `log_action()` has no connection of its
+own -- `configure(redis_conn, max_entries)` is called once from
+`RQService.__init__` to wire one up, rather than threading a connection
+through every one of its call sites. A Redis failure on the push path is
+swallowed (the logger call above still succeeds either way); persistence
+is best-effort, not a reliability requirement for audit logging itself.
 
 **`services/rq_service.py`** — `RQService` wraps the `redis`/`rq` Python
 APIs and owns all the business logic: what counts as "connected", how a

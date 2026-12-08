@@ -19,6 +19,7 @@ import fakeredis
 import pytest
 from rq import Queue, SimpleWorker
 
+from rq_mcp.services import audit
 from rq_mcp.services.rq_service import RQService
 from tests import fixtures_tasks as tasks
 
@@ -27,6 +28,10 @@ from tests import fixtures_tasks as tasks
 def service() -> RQService:
     svc = RQService("redis://localhost:6379/0")
     svc._redis = fakeredis.FakeRedis()
+    # audit.configure() ran in __init__ against the real (unconnected)
+    # client above -- re-point it at the fake one so log_action's
+    # persistence lands where this test's assertions can see it.
+    audit.configure(svc._redis, svc._audit_log_max)
     return svc
 
 
@@ -169,3 +174,23 @@ def test_redaction_applies_to_sensitive_kwargs(service: RQService) -> None:
 
     assert result["kwargs"]["password"] == "***REDACTED***"
     assert result["kwargs"]["user"] == "dawid"
+
+
+def test_audit_log_round_trips_through_real_redis(service: RQService) -> None:
+    service.resume_workers()
+    service.resume_workers()
+
+    result = service.get_audit_log()
+
+    assert result["count"] == 2
+    assert all(r["tool"] == "resume_workers" for r in result["records"])
+
+
+def test_audit_log_ltrim_caps_persisted_entries(service: RQService) -> None:
+    service._audit_log_max = 2
+    audit.configure(service._redis, service._audit_log_max)
+
+    for _ in range(5):
+        service.resume_workers()
+
+    assert service._redis.llen(audit.AUDIT_LOG_KEY) == 2

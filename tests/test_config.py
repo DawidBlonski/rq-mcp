@@ -49,6 +49,18 @@ def test_get_settings_reads_task_whitelist_path(monkeypatch: pytest.MonkeyPatch)
     assert settings.task_whitelist_path == "/tmp/whitelist.toml"
 
 
+def test_get_settings_audit_log_max_defaults_to_500(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RQ_MCP_AUDIT_LOG_MAX", raising=False)
+    settings = get_settings()
+    assert settings.audit_log_max == 500
+
+
+def test_get_settings_reads_audit_log_max(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RQ_MCP_AUDIT_LOG_MAX", "10")
+    settings = get_settings()
+    assert settings.audit_log_max == 10
+
+
 @pytest.mark.parametrize(
     ("current", "required", "expected"),
     [
@@ -75,6 +87,7 @@ def test_settings_is_frozen() -> None:
         oldest_job_threshold_s=1,
         high_failure_threshold=1,
         task_whitelist_path=None,
+        audit_log_max=500,
     )
     with pytest.raises(AttributeError):
         settings.redis_url = "redis://y"  # type: ignore[misc]

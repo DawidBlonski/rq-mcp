@@ -25,6 +25,7 @@ def create_server() -> MCPServer:
         oldest_job_threshold_s=settings.oldest_job_threshold_s,
         high_failure_threshold=settings.high_failure_threshold,
         task_whitelist_path=settings.task_whitelist_path,
+        audit_log_max=settings.audit_log_max,
     )
 
     server = MCPServer(name="rq-mcp")

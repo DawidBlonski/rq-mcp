@@ -3,6 +3,7 @@ connection and RQ classes are mocked."""
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -13,6 +14,8 @@ from rq.exceptions import DeserializationError, InvalidJobOperation, NoSuchJobEr
 from rq.job import JobStatus
 from rq.results import Result
 
+from rq_mcp.services import audit
+from rq_mcp.services.helpers import MAX_LIMIT
 from rq_mcp.services.rq_service import RQService
 
 REDIS_URL = "redis://localhost:6379/0"
@@ -1854,3 +1857,62 @@ def test_resume_workers_calls_rq_resume_no_confirm_needed() -> None:
 
     resume_fn.assert_called_once_with(service._redis)
     assert result == {"resumed": True}
+
+
+def _raw_audit_record(tool: str, job_id: str | None = None) -> str:
+    return json.dumps({"timestamp": "2026-01-01T00:00:00+00:00", "tool": tool, "job_id": job_id})
+
+
+def test_get_audit_log_returns_records_newest_first() -> None:
+    service = make_service()
+    service._redis.lrange.return_value = [
+        _raw_audit_record("cancel_job"),
+        _raw_audit_record("requeue_job"),
+    ]
+
+    result = service.get_audit_log()
+
+    service._redis.lrange.assert_called_once_with(audit.AUDIT_LOG_KEY, 0, 49)
+    assert result["count"] == 2
+    assert [r["tool"] for r in result["records"]] == ["cancel_job", "requeue_job"]
+
+
+def test_get_audit_log_filters_by_tool_and_job_id() -> None:
+    service = make_service()
+    service._redis.lrange.return_value = [
+        _raw_audit_record("cancel_job", "job-1"),
+        _raw_audit_record("cancel_job", "job-2"),
+        _raw_audit_record("requeue_job", "job-1"),
+    ]
+
+    result = service.get_audit_log(tool="cancel_job", job_id="job-1")
+
+    assert result["count"] == 1
+    assert result["records"][0]["job_id"] == "job-1"
+
+
+def test_get_audit_log_clamps_limit_to_max() -> None:
+    service = make_service()
+    service._redis.lrange.return_value = []
+
+    service.get_audit_log(limit=10_000)
+
+    service._redis.lrange.assert_called_once_with(audit.AUDIT_LOG_KEY, 0, MAX_LIMIT - 1)
+
+
+def test_get_audit_log_empty_list() -> None:
+    service = make_service()
+    service._redis.lrange.return_value = []
+
+    result = service.get_audit_log()
+
+    assert result == {"records": [], "count": 0}
+
+
+def test_get_audit_log_skips_unparseable_entries() -> None:
+    service = make_service()
+    service._redis.lrange.return_value = [_raw_audit_record("cancel_job"), b"not json"]
+
+    result = service.get_audit_log()
+
+    assert result["count"] == 1
