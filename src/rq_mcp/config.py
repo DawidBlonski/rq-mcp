@@ -10,6 +10,7 @@ DEFAULT_REDIS_URL = "redis://localhost:6379/0"
 DEFAULT_WORKER_TTL_S = 420
 DEFAULT_OLDEST_JOB_THRESHOLD_S = 300
 DEFAULT_HIGH_FAILURE_THRESHOLD = 50
+DEFAULT_AUDIT_LOG_MAX = 500
 
 
 class Mode(StrEnum):
@@ -38,6 +39,7 @@ class Settings:
     oldest_job_threshold_s: int
     high_failure_threshold: int
     task_whitelist_path: str | None
+    audit_log_max: int
 
 
 def get_settings() -> Settings:
@@ -60,4 +62,5 @@ def get_settings() -> Settings:
             os.environ.get("RQ_MCP_HIGH_FAILURE_THRESHOLD", DEFAULT_HIGH_FAILURE_THRESHOLD)
         ),
         task_whitelist_path=os.environ.get("RQ_MCP_TASK_WHITELIST"),
+        audit_log_max=int(os.environ.get("RQ_MCP_AUDIT_LOG_MAX", DEFAULT_AUDIT_LOG_MAX)),
     )

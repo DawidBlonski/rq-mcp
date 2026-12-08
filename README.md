@@ -55,6 +55,7 @@ All configuration is via environment variables.
 | `RQ_MCP_OLDEST_JOB_THRESHOLD_S` | `300` | `health_check`'s `OLDEST_JOB_TOO_OLD` threshold |
 | `RQ_MCP_HIGH_FAILURE_THRESHOLD` | `50` | `health_check`'s `HIGH_FAILURE_COUNT` threshold |
 | `RQ_MCP_TASK_WHITELIST` | unset | Path to a TOML file listing functions `enqueue_task` may enqueue (`write` mode) — see [`examples/task_whitelist.toml`](examples/task_whitelist.toml). Unset/missing/unparseable all mean "nothing is enqueueable" (fails closed). |
+| `RQ_MCP_AUDIT_LOG_MAX` | `500` | Max entries the bounded Redis audit-log list (`get_audit_log`) keeps; older entries are trimmed |
 
 ```bash
 export REDIS_URL="redis://localhost:6379/0"
@@ -176,7 +177,7 @@ model" and "Safe deployment" below.
 
 ### Read-only (`readonly` mode and above)
 
-All 12 of these are read-only (`readOnlyHint: true`).
+All 14 of these are read-only (`readOnlyHint: true`).
 
 **System**
 - `get_rq_info` — Redis connection status, Redis/RQ versions, discovered
@@ -184,6 +185,9 @@ All 12 of these are read-only (`readOnlyHint: true`).
 - `redis_info` — selected Redis `INFO` fields (`used_memory`, `maxmemory`,
   `maxmemory_policy`, `evicted_keys`, `connected_clients`, per-database key
   counts), by section (defaults to memory/clients/stats/keyspace).
+- `get_audit_log` — the most recent write/admin audit-log records
+  (newest first) from the bounded Redis list every `log_action()` call
+  persists to, optionally filtered by `tool` and/or `job_id`.
 
 **Queues**
 - `list_queues` — per queue: job counts by status (queued, started,
@@ -369,11 +373,15 @@ actual access control. Keep in mind:
   independently of this server — bind it to a private network, use
   Redis ACLs/auth, and don't rely on `RQ_MCP_MODE` as your only line of
   defense.
-- **Audit logging is a log line, not a tamper-proof trail.** Every
-  write/admin call (success, rejection, or dry run) goes through
-  `services/audit.py`'s `log_action()` to the `rq_mcp.audit` logger —
-  useful for after-the-fact review if you route/persist it, but it's
-  ordinary application logging, not a signed or immutable record.
+- **Audit logging is a log line plus a bounded Redis list, not a
+  tamper-proof trail.** Every write/admin call (success, rejection, or
+  dry run) goes through `services/audit.py`'s `log_action()`, which
+  both emits to the `rq_mcp.audit` logger and (best-effort) pushes onto
+  a Redis list capped at `RQ_MCP_AUDIT_LOG_MAX` entries (default 500),
+  queryable via `get_audit_log`. Useful for after-the-fact review, but
+  it's ordinary application logging and a plain Redis list, not a
+  signed or immutable record — anyone with Redis admin access can edit
+  or clear it.
 
 ## Running tests
 

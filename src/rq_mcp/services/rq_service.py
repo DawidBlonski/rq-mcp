@@ -6,6 +6,7 @@ This module owns all Redis/RQ business logic. MCP tools should call into
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -21,13 +22,16 @@ from rq.results import Result
 from rq.suspension import resume, suspend
 
 from rq_mcp.config import (
+    DEFAULT_AUDIT_LOG_MAX,
     DEFAULT_HIGH_FAILURE_THRESHOLD,
     DEFAULT_OLDEST_JOB_THRESHOLD_S,
     DEFAULT_WORKER_TTL_S,
 )
+from rq_mcp.services import audit
 from rq_mcp.services.audit import log_action
 from rq_mcp.services.helpers import (
     MAX_FIELD_BYTES,
+    MAX_LIMIT,
     cap_list_response,
     clamp_pagination,
     redact,
@@ -114,6 +118,7 @@ class RQService:
         oldest_job_threshold_s: int = DEFAULT_OLDEST_JOB_THRESHOLD_S,
         high_failure_threshold: int = DEFAULT_HIGH_FAILURE_THRESHOLD,
         task_whitelist_path: str | None = None,
+        audit_log_max: int = DEFAULT_AUDIT_LOG_MAX,
     ) -> None:
         self._redis_url = redis_url
         self._redis: Redis = redis.from_url(redis_url)
@@ -121,6 +126,8 @@ class RQService:
         self._oldest_job_threshold_s = oldest_job_threshold_s
         self._high_failure_threshold = high_failure_threshold
         self._task_whitelist_path = task_whitelist_path
+        self._audit_log_max = audit_log_max
+        audit.configure(self._redis, audit_log_max)
 
     def list_task_functions(self) -> list[dict[str, Any]]:
         """Return the enqueue-able function whitelist (name, description, args).
@@ -825,6 +832,35 @@ class RQService:
         if ignored:
             result["ignored_sections"] = ignored
         return result
+
+    def get_audit_log(
+        self, limit: int = 50, tool: str | None = None, job_id: str | None = None
+    ) -> dict[str, Any]:
+        """Return the most recent audit-log records, newest first.
+
+        Reads up to `limit` entries from the bounded Redis list
+        `log_action()` persists to (clamped to `MAX_LIMIT`, same
+        pagination discipline as the list tools -- never the full
+        list), then filters client-side by `tool`/`job_id` if given,
+        AND'd together -- same bounded-read-then-filter pattern as
+        `requeue_failed`.
+        """
+        limit = max(1, min(limit, MAX_LIMIT))
+        raw = self._redis.lrange(audit.AUDIT_LOG_KEY, 0, limit - 1)
+
+        records = []
+        for item in raw:
+            try:
+                record = json.loads(item)
+            except TypeError, ValueError:
+                continue
+            if tool is not None and record.get("tool") != tool:
+                continue
+            if job_id is not None and record.get("job_id") != job_id:
+                continue
+            records.append(record)
+
+        return {"records": records, "count": len(records)}
 
     def list_workers(self, queue_name: str | None = None) -> list[dict[str, Any]]:
         """Return summaries for every currently registered worker.
