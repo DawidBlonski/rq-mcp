@@ -204,6 +204,10 @@ All 12 of these are read-only (`readOnlyHint: true`).
   exception type: count, an example job ID, first/last failure time.
 - `list_scheduled_jobs` — a queue's scheduled jobs: ID, function name,
   scheduled time, paginated.
+- `get_job_dependents` — jobs waiting on a given job (the inverse of
+  `get_job`'s `dependency_ids`): ID, function name, status, up to `limit`
+  (default 200), plus the total dependent count. `null` if the job
+  doesn't exist.
 
 **Workers**
 - `list_workers` — every registered worker (optionally filtered by queue):
