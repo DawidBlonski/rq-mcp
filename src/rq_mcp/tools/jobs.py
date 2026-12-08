@@ -68,8 +68,18 @@ def register_job_tools(server: MCPServer, service: RQService) -> None:
         """
         return service.list_scheduled_jobs(queue_name, offset, limit)
 
+    def get_job_dependents(job_id: str, limit: int = 200) -> dict[str, Any] | None:
+        """Return jobs waiting on the given job, or null if it does not exist.
+
+        The inverse of `get_job`'s `dependency_ids`: given a job, what
+        else is blocked by it. Returns up to `limit` dependents (id,
+        func_name, status) plus the total dependent count.
+        """
+        return service.get_job_dependents(job_id, limit)
+
     server.add_tool(get_job, annotations=READONLY_ANNOTATIONS)
     server.add_tool(get_job_result, annotations=READONLY_ANNOTATIONS)
     server.add_tool(list_jobs, annotations=READONLY_ANNOTATIONS)
     server.add_tool(summarize_failures, annotations=READONLY_ANNOTATIONS)
     server.add_tool(list_scheduled_jobs, annotations=READONLY_ANNOTATIONS)
+    server.add_tool(get_job_dependents, annotations=READONLY_ANNOTATIONS)

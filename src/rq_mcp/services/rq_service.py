@@ -59,6 +59,14 @@ _MAX_FAILURE_SCAN = 1000
 # _MAX_FAILURE_SCAN -- the count is checked first, the read is bounded.
 _MAX_ORPHAN_SCAN = 500
 
+# Bound on how many dependent IDs get_job_dependents will deserialize.
+# Unlike _MAX_FAILURE_SCAN/_MAX_ORPHAN_SCAN, the underlying Redis read
+# (SMEMBERS on one job's own dependents set, via job.dependent_ids) is
+# already exact and proportional to actual fan-out, not a scan of an
+# unrelated full registry -- this only guards against a pathologically
+# wide fan-out job.
+_MAX_DEPENDENTS_FETCH = 500
+
 # cancel_job only accepts jobs that haven't started executing yet.
 _CANCELABLE_STATUSES = (JobStatus.QUEUED, JobStatus.SCHEDULED, JobStatus.DEFERRED)
 
@@ -522,6 +530,45 @@ class RQService:
             "result": result_value,
             "exc_info": exc_info,
             "truncated": truncated,
+        }
+
+    def get_job_dependents(self, job_id: str, limit: int = 200) -> dict[str, Any] | None:
+        """Return jobs whose `dependency_ids` include the given job.
+
+        The inverse of `get_job`'s `dependency_ids`. RQ maintains a
+        reverse index per job (`job.dependent_ids`, a Redis set at
+        `rq:job:<id>:dependents`, kept current by `register_dependency`/
+        `Queue.enqueue_dependents`) -- so this is a direct lookup, not a
+        registry scan like `summarize_failures`/`ORPHANED_STARTED_JOB`;
+        there's no `queue_name` parameter since dependents aren't
+        queue-scoped. `limit` (clamped to `_MAX_DEPENDENTS_FETCH`) bounds
+        how many of those IDs get deserialized into summaries.
+        """
+        try:
+            job = Job.fetch(job_id, connection=self._redis)
+        except NoSuchJobError:
+            return None
+
+        dependent_ids = job.dependent_ids
+        limit = max(1, min(limit, _MAX_DEPENDENTS_FETCH))
+        fetch_ids = dependent_ids[:limit]
+        dependent_jobs = Job.fetch_many(fetch_ids, connection=self._redis)
+
+        dependents = [
+            {
+                "id": dependent.id,
+                "func_name": dependent.func_name,
+                "status": dependent.get_status(refresh=False).value,
+            }
+            for dependent in dependent_jobs
+            if dependent is not None
+        ]
+
+        return {
+            "id": job_id,
+            "total": len(dependent_ids),
+            "dependents": dependents,
+            "truncated": len(dependent_ids) > limit,
         }
 
     def _shaped_field(self, getter: Callable[[], Any]) -> tuple[Any, bool]:

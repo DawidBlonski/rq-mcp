@@ -127,6 +127,40 @@ def test_truncation_applies_to_large_result(service: RQService) -> None:
     assert len(result["result"].encode("utf-8")) <= 100 + len("... (truncated)")
 
 
+def test_job_dependents_returns_jobs_waiting_on_it(service: RQService) -> None:
+    queue = _queue(service)
+    parent = queue.enqueue(tasks.add, 1, 2)
+    dep1 = queue.enqueue(tasks.add, 3, 4, depends_on=parent)
+    dep2 = queue.enqueue(tasks.add, 5, 6, depends_on=parent)
+
+    result = service.get_job_dependents(parent.id)
+
+    assert result["total"] == 2
+    ids = {d["id"] for d in result["dependents"]}
+    assert ids == {dep1.id, dep2.id}
+    assert all(d["status"] == "deferred" for d in result["dependents"])
+
+
+def test_job_with_no_dependents_returns_empty(service: RQService) -> None:
+    queue = _queue(service)
+    job = queue.enqueue(tasks.add, 1, 2)
+
+    result = service.get_job_dependents(job.id)
+
+    assert result == {"id": job.id, "total": 0, "dependents": [], "truncated": False}
+
+
+def test_job_dependents_skips_a_vanished_dependent(service: RQService) -> None:
+    queue = _queue(service)
+    parent = queue.enqueue(tasks.add, 1, 2)
+    service._redis.sadd(parent.dependents_key, "ghost-job-id")
+
+    result = service.get_job_dependents(parent.id)
+
+    assert result["total"] == 1
+    assert result["dependents"] == []
+
+
 def test_redaction_applies_to_sensitive_kwargs(service: RQService) -> None:
     queue = _queue(service)
     job = queue.enqueue(tasks.echo, password="hunter2", user="dawid")

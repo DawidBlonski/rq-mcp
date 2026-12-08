@@ -303,6 +303,54 @@ def test_get_job_result_truncates_large_result() -> None:
     assert len(result["result"].encode("utf-8")) <= 100 + len("... (truncated)")
 
 
+def test_get_job_dependents_returns_none_when_job_does_not_exist() -> None:
+    service = make_service()
+
+    with patch("rq_mcp.services.rq_service.Job.fetch", side_effect=NoSuchJobError("nope")):
+        result = service.get_job_dependents("missing")
+
+    assert result is None
+
+
+def test_get_job_dependents_returns_summaries_and_skips_missing() -> None:
+    service = make_service()
+    fake_job = _fake_full_job()
+    fake_job.dependent_ids = ["id1", "id2"]
+
+    with (
+        patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job),
+        patch(
+            "rq_mcp.services.rq_service.Job.fetch_many",
+            return_value=[_fake_job_summary("id1"), None],
+        ),
+    ):
+        result = service.get_job_dependents("job-1")
+
+    assert result["total"] == 2
+    assert len(result["dependents"]) == 1
+    assert result["dependents"][0] == {"id": "id1", "func_name": "tasks.add", "status": "queued"}
+    assert result["truncated"] is False
+
+
+def test_get_job_dependents_clamps_limit_and_flags_truncation() -> None:
+    service = make_service()
+    fake_job = _fake_full_job()
+    fake_job.dependent_ids = ["id1", "id2", "id3"]
+
+    with (
+        patch("rq_mcp.services.rq_service.Job.fetch", return_value=fake_job),
+        patch(
+            "rq_mcp.services.rq_service.Job.fetch_many",
+            return_value=[_fake_job_summary("id1"), _fake_job_summary("id2")],
+        ) as fetch_many,
+    ):
+        result = service.get_job_dependents("job-1", limit=2)
+
+    fetch_many.assert_called_once_with(["id1", "id2"], connection=service._redis)
+    assert result["total"] == 3
+    assert result["truncated"] is True
+
+
 def test_list_jobs_rejects_invalid_status() -> None:
     service = make_service()
 
