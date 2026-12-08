@@ -235,6 +235,9 @@ Mutate job state, but nothing here deletes data or touches workers.
 - `requeue_failed` — bulk-requeue a queue's failed jobs, optionally
   filtered by function name/exception type; `dry_run=True` by default.
 - `cancel_job` — cancel a queued/scheduled/deferred job.
+- `cancel_queued` — bulk-cancel a queue's queued jobs, optionally
+  filtered by function name; `dry_run=True` by default. Scheduled/
+  deferred jobs are out of scope — use `cancel_job` for those.
 - `stop_running_job` — send a stop signal to a currently-executing job.
 
 ### Admin (`admin` mode only)
@@ -324,7 +327,7 @@ it doesn't cover).
 | Mode | Inspection | Job mutations | Destructive operations | Worker control |
 |---|---|---|---|---|
 | `readonly` (default) | All 12 tools | None | None | Inspect only (`list_workers`, `get_worker`) |
-| `write` | Inherited | `enqueue_task` (whitelist-only, see below), `requeue_job`/`requeue_failed`, `cancel_job`, `stop_running_job` | None | Same as `readonly` — can stop a job a worker is running, but can't shut down or suspend the worker itself |
+| `write` | Inherited | `enqueue_task` (whitelist-only, see below), `requeue_job`/`requeue_failed`, `cancel_job`/`cancel_queued`, `stop_running_job` | None | Same as `readonly` — can stop a job a worker is running, but can't shut down or suspend the worker itself |
 | `admin` | Inherited | Inherited | `delete_job`, `clear_registry`, `empty_queue` — all gated behind `confirm=True` (or `dry_run=True` to preview) | `shutdown_worker` (single worker); `suspend_workers`/`resume_workers` (**global** — every worker on this Redis, not just one queue) |
 
 Two things worth calling out explicitly:

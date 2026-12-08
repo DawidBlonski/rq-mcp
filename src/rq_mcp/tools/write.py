@@ -100,6 +100,22 @@ def register_write_tools(server: MCPServer, service: RQService, mode: Mode) -> N
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
+    def cancel_queued(
+        queue_name: str,
+        func_name: str | None = None,
+        limit: int = 200,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Bulk-cancel a queue's queued jobs, optionally filtered by function name.
+
+        `dry_run` defaults to `True` -- it only reports which jobs *would*
+        be canceled (up to `limit`, default 200) without changing
+        anything. Pass `dry_run=False` to actually cancel them.
+        Scheduled/deferred jobs are out of scope -- cancel those
+        individually via `cancel_job`.
+        """
+        return service.cancel_queued(queue_name, func_name, limit, dry_run)
+
     def stop_running_job(job_id: str) -> dict[str, Any]:
         """Request that a currently-executing (started) job be stopped.
 
@@ -117,4 +133,5 @@ def register_write_tools(server: MCPServer, service: RQService, mode: Mode) -> N
     server.add_tool(requeue_job, annotations=WRITE_ANNOTATIONS)
     server.add_tool(requeue_failed, annotations=WRITE_ANNOTATIONS)
     server.add_tool(cancel_job, annotations=DESTRUCTIVE_ANNOTATIONS)
+    server.add_tool(cancel_queued, annotations=DESTRUCTIVE_ANNOTATIONS)
     server.add_tool(stop_running_job, annotations=DESTRUCTIVE_ANNOTATIONS)

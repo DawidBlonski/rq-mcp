@@ -1473,6 +1473,123 @@ def test_cancel_job_rejects_non_cancelable_statuses(status: JobStatus) -> None:
     fake_job.cancel.assert_not_called()
 
 
+def _fake_queued_job(
+    job_id: str, func_name: str, status: JobStatus = JobStatus.QUEUED
+) -> MagicMock:
+    job = MagicMock()
+    job.id = job_id
+    job.func_name = func_name
+    job.get_status.return_value = status
+    return job
+
+
+def test_cancel_queued_dry_run_does_not_mutate() -> None:
+    service = make_service()
+
+    fake_queue = MagicMock()
+    fake_queue.get_job_ids.return_value = ["a", "b"]
+
+    jobs = [
+        _fake_queued_job("a", "tasks.add"),
+        _fake_queued_job("b", "tasks.add"),
+    ]
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=jobs),
+    ):
+        result = service.cancel_queued("default")
+
+    assert result["dry_run"] is True
+    assert result["matched"] == 2
+    assert result["job_ids"] == ["a", "b"]
+    for job in jobs:
+        job.cancel.assert_not_called()
+
+
+def test_cancel_queued_real_run_cancels_matching_jobs_only() -> None:
+    service = make_service()
+
+    fake_queue = MagicMock()
+    fake_queue.get_job_ids.return_value = ["a", "b"]
+
+    jobs = [
+        _fake_queued_job("a", "tasks.add"),
+        _fake_queued_job("b", "tasks.other"),
+    ]
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=jobs),
+    ):
+        result = service.cancel_queued("default", func_name="tasks.add", dry_run=False)
+
+    assert result["dry_run"] is False
+    assert result["matched"] == 1
+    assert result["canceled"] == 1
+    assert result["job_ids"] == ["a"]
+    jobs[0].cancel.assert_called_once()
+    jobs[1].cancel.assert_not_called()
+
+
+def test_cancel_queued_filter_excludes_non_queued_status() -> None:
+    service = make_service()
+
+    fake_queue = MagicMock()
+    fake_queue.get_job_ids.return_value = ["a", "b"]
+
+    jobs = [
+        _fake_queued_job("a", "tasks.add", status=JobStatus.QUEUED),
+        _fake_queued_job("b", "tasks.add", status=JobStatus.STARTED),
+    ]
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=jobs),
+    ):
+        result = service.cancel_queued("default")
+
+    assert result["matched"] == 1
+    assert result["job_ids"] == ["a"]
+
+
+def test_cancel_queued_empty_when_no_matches() -> None:
+    service = make_service()
+
+    fake_queue = MagicMock()
+    fake_queue.get_job_ids.return_value = []
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=[]),
+    ):
+        result = service.cancel_queued("default")
+
+    assert result["matched"] == 0
+    assert result["job_ids"] == []
+
+
+def test_cancel_queued_skips_job_that_raced_out_of_queued_before_cancel() -> None:
+    service = make_service()
+
+    fake_queue = MagicMock()
+    fake_queue.get_job_ids.return_value = ["a"]
+
+    job = _fake_queued_job("a", "tasks.add")
+    # Queued during the scan, but started by a worker before cancel() runs.
+    job.get_status.side_effect = [JobStatus.QUEUED, JobStatus.STARTED]
+
+    with (
+        patch("rq_mcp.services.rq_service.Queue", return_value=fake_queue),
+        patch("rq_mcp.services.rq_service.Job.fetch_many", return_value=[job]),
+    ):
+        result = service.cancel_queued("default", dry_run=False)
+
+    assert result["matched"] == 1
+    assert result["canceled"] == 0
+    job.cancel.assert_not_called()
+
+
 def test_stop_running_job_returns_error_when_job_does_not_exist() -> None:
     service = make_service()
 
